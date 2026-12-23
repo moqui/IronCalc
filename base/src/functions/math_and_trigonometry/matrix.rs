@@ -1,5 +1,6 @@
 use crate::{
     calc_result::CalcResult,
+    evaluation::{not_in_time, Evaluation},
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -59,14 +60,28 @@ fn to_square_matrix(
     Ok((n, mat))
 }
 
+/// Why a matrix has no LU decomposition.
+enum NoDecomposition {
+    Singular,
+    /// The time of the evaluation was up before it was done
+    NotInTime,
+}
+
 /// LU decomposition with partial pivoting (in-place).
 /// Returns (sign, swaps) where swaps[k] is the row swapped with row k at step k.
 /// After the call `mat` holds the LU factors (L below diagonal, U on/above diagonal).
-fn lu_decompose(mat: &mut [f64], n: usize) -> Result<(f64, Vec<usize>), ()> {
+fn lu_decompose(
+    mat: &mut [f64],
+    n: usize,
+    evaluation: &mut Evaluation,
+) -> Result<(f64, Vec<usize>), NoDecomposition> {
     let mut swaps: Vec<usize> = vec![0; n];
     let mut sign = 1.0f64;
 
     for col in 0..n {
+        if evaluation.out_of_time_for((n - col) * (n - col)) {
+            return Err(NoDecomposition::NotInTime);
+        }
         let mut max_val = mat[col * n + col].abs();
         let mut max_row = col;
         for row in (col + 1)..n {
@@ -77,7 +92,7 @@ fn lu_decompose(mat: &mut [f64], n: usize) -> Result<(f64, Vec<usize>), ()> {
             }
         }
         if max_val < f64::EPSILON {
-            return Err(());
+            return Err(NoDecomposition::Singular);
         }
         swaps[col] = max_row;
         if max_row != col {
@@ -118,8 +133,9 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        match lu_decompose(&mut mat, n) {
-            Err(()) => CalcResult::Number(0.0),
+        match lu_decompose(&mut mat, n, &mut self.evaluation) {
+            Err(NoDecomposition::Singular) => CalcResult::Number(0.0),
+            Err(NoDecomposition::NotInTime) => not_in_time(cell),
             Ok((sign, _)) => {
                 let mut det = sign;
                 for i in 0..n {
@@ -149,17 +165,21 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let (_, swaps) = match lu_decompose(&mut mat, n) {
+        let (_, swaps) = match lu_decompose(&mut mat, n, &mut self.evaluation) {
             Ok(v) => v,
-            Err(()) => {
+            Err(NoDecomposition::Singular) => {
                 return CalcResult::new_error(Error::NUM, cell, "matrix is singular".to_string())
             }
+            Err(NoDecomposition::NotInTime) => return not_in_time(cell),
         };
 
         // Solve A*X = I column by column: apply P, then forward/back substitution.
         let mut inv = vec![0.0f64; n * n];
         let mut col_vec = vec![0.0f64; n];
         for col in 0..n {
+            if self.evaluation.out_of_time_for(n * n) {
+                return not_in_time(cell);
+            }
             // Build identity column, then apply the same row swaps (P * e_col).
             col_vec.fill(0.0);
             col_vec[col] = 1.0;

@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use crate::cell::CellValue;
 use crate::cf_types::{
     CfRuleInput, Cfvo, ColorScaleThreshold, Icon, IconThreshold, PeriodType, TextOperator,
     ValueOperator,
@@ -296,6 +297,58 @@ fn conditional_formats_done_in_time_draw_the_same_as_with_no_limit() {
     model.set_theme(model.get_theme());
     assert!(drawn(&model) == expected);
     assert!(model.late_cells().is_empty());
+}
+
+#[test]
+fn matrices_done_in_time_have_the_same_values_as_with_no_limit() {
+    let values = |limit: Option<Duration>| {
+        let mut model = new_empty_model();
+        // enough numbers for the clock to be looked at within each function
+        for row in 1..=60 {
+            for column in 1..=60 {
+                let value = (row * 31 + column * column * 17 + row * column * 7) % 97;
+                let value = if row == column { value + 900 } else { value };
+                model
+                    .set_user_input(0, row, column, value.to_string())
+                    .unwrap();
+            }
+        }
+        model.add_sheet("Results").unwrap();
+        let formulas = [
+            "=MMULT(Sheet1!A1:BH60,Sheet1!A1:BH60)",
+            "=MMULT(Sheet1!A1:BH60,TRANSPOSE(Sheet1!A1:BH60))",
+            "=MINVERSE(Sheet1!A1:BH60)",
+            "=MDETERM(Sheet1!A1:H8)",
+            "=LINEST(Sheet1!A1:A60,Sheet1!B1:K60,TRUE,TRUE)",
+            "=LOGEST(Sheet1!A1:A60+1,Sheet1!B1:K60)",
+            "=TREND(Sheet1!A1:A60,Sheet1!B1:K60)",
+            "=GROWTH(Sheet1!A1:A60+1,Sheet1!B1:K60)",
+            // the errors are what they were too
+            "=MINVERSE(Sheet1!A1:B2*0)",
+            "=MDETERM(Sheet1!A1:B2*0)",
+        ];
+        for (index, formula) in formulas.iter().enumerate() {
+            let row = 1 + 100 * index as i32;
+            model
+                .set_user_input(1, row, 1, formula.to_string())
+                .unwrap();
+        }
+        model.set_evaluation_time_limit(limit);
+        model.evaluate();
+        assert!(model.late_cells().is_empty());
+        let mut values = Vec::new();
+        for row in 1..=1000 {
+            for column in 1..=61 {
+                values.push(model.get_cell_value_by_index(1, row, column).unwrap());
+            }
+        }
+        values
+    };
+    let expected = values(None);
+    assert!((0..8).all(|index| matches!(expected[index * 6100], CellValue::Number(_))));
+    assert_eq!(expected[8 * 6100], CellValue::String("#NUM!".to_string()));
+    assert_eq!(expected[9 * 6100], CellValue::Number(0.0));
+    assert!(values(Some(Duration::from_secs(60))) == expected);
 }
 
 #[test]

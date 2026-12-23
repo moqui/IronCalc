@@ -1,5 +1,6 @@
 use crate::{
     calc_result::CalcResult,
+    evaluation::{not_in_time, Evaluation},
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -113,7 +114,12 @@ impl Matrix {
 }
 
 /// The product of two matrices of numbers.
-fn multiply(a: Numbers, b: Numbers, cell: CellReferenceIndex) -> CalcResult {
+fn multiply(
+    a: Numbers,
+    b: Numbers,
+    cell: CellReferenceIndex,
+    evaluation: &mut Evaluation,
+) -> CalcResult {
     let (m, k) = a.shape();
     let (k2, n) = b.shape();
     if k != k2 {
@@ -127,6 +133,9 @@ fn multiply(a: Numbers, b: Numbers, cell: CellReferenceIndex) -> CalcResult {
     // terms are added in that order, whichever way the matrices are walked.
     let mut product = vec![0.0f64; m * n];
     for (a_row, product_row) in a.chunks(k).zip(product.chunks_mut(n)) {
+        if evaluation.out_of_time_for(k * n) {
+            return not_in_time(cell);
+        }
         if b.transposed {
             // The columns of B are the rows of what it holds
             for (b_column, sum) in b.values.chunks(k).zip(product_row.iter_mut()) {
@@ -185,7 +194,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         match (a, b) {
-            (Matrix::Numbers(a), Matrix::Numbers(b)) => multiply(a, b, cell),
+            (Matrix::Numbers(a), Matrix::Numbers(b)) => multiply(a, b, cell, &mut self.evaluation),
             (a, b) => mmult_arrays(a.into_array(), b.into_array(), cell),
         }
     }
@@ -408,7 +417,7 @@ mod test {
                         ..*numbers
                     };
                     let expected = mmult_arrays(copy(&a).into_array(), copy(&b).into_array(), cell);
-                    let product = multiply(a, b, cell);
+                    let product = multiply(a, b, cell, &mut Evaluation::default());
                     assert_eq!(
                         bits(product).unwrap(),
                         bits(expected).unwrap(),

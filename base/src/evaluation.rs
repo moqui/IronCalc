@@ -463,6 +463,9 @@ pub(crate) struct Evaluation {
 /// clock: an evaluation with no time limit never looks.
 const WORK_PER_LOOK: u32 = 1024;
 
+/// The multiplications of a matrix function that count as one cell read.
+const PRODUCTS_PER_WORK: usize = 64;
+
 /// What a formula holds that its evaluation had no time for.
 pub(crate) const NOT_IN_TIME: &str = "Not calculated in time";
 
@@ -570,6 +573,14 @@ impl Evaluation {
         self.ran_out
     }
 
+    /// `out_of_time` for a step of a function's own loop over numbers, one of
+    /// about so many multiplications.
+    pub(crate) fn out_of_time_for(&mut self, products: usize) -> bool {
+        let work = u32::try_from(products / PRODUCTS_PER_WORK).unwrap_or(u32::MAX);
+        self.work = self.work.saturating_add(work).min(WORK_PER_LOOK);
+        self.out_of_time()
+    }
+
     /// See `Model::record_seen`. Here so that a read can be put on record
     /// while the sheet it was made in is still borrowed.
     pub(crate) fn record_seen(&mut self, position: CellReferenceIndex, seen: Seen) {
@@ -621,8 +632,10 @@ impl<'a> Model<'a> {
     /// it, every formula not done yet holds `#CALC!`, "not calculated in
     /// time": the one that runs when the time is up, those that read it and
     /// those not run yet. The others keep the values they came to. The clock
-    /// is looked at every so many nodes, cells and rows, so a function at work
-    /// on an array of its own does not stop before it is done with it.
+    /// is looked at every so many nodes, cells and rows, and between the steps
+    /// of the matrix functions (MMULT, MINVERSE, MDETERM, LINEST and those like
+    /// it). Another function at work on an array of its own does not stop
+    /// before it is done with it.
     ///
     /// The conditional formats are read after that, and have as long again:
     /// what they have not come to by then is not drawn, and no formula is late

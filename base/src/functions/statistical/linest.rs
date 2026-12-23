@@ -1,4 +1,5 @@
 use crate::cast::calc_result_to_array_node;
+use crate::evaluation::{not_in_time, Evaluation};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
@@ -33,12 +34,15 @@ struct LeastSquares {
 /// * A column of size 0 (all zeros, or constant once centered) is never removed.
 //    It stays in the model with coefficient 0, counts in the degrees of freedom and
 ///   takes a component of y into the regression sum of squares.
+///
+/// None when the time of the evaluation is up before it is done.
 fn least_squares(
     mut columns: Vec<Vec<f64>>,
     sizes: &[f64],
     mut y: Vec<f64>,
     intercept_first: bool,
-) -> LeastSquares {
+    evaluation: &mut Evaluation,
+) -> Option<LeastSquares> {
     let n = y.len();
     let k = columns.len();
     let mut remaining: Vec<usize> = (0..k).collect();
@@ -46,6 +50,10 @@ fn least_squares(
     let mut order: Vec<usize> = Vec::with_capacity(k);
 
     for row in 0..n {
+        // The part left of each column is read twice, then read and written
+        if evaluation.out_of_time_for(4 * (n - row) * (k + 1)) {
+            return None;
+        }
         let part_left = |column: &[f64]| norm(&column[row..]);
         let next = if intercept_first && row == 0 {
             0
@@ -109,6 +117,9 @@ fn least_squares(
     let m = pivots.len();
     let mut r_inverse = vec![vec![0.0; m]; m];
     for i in (0..m).rev() {
+        if evaluation.out_of_time_for((m - i) * (m - i)) {
+            return None;
+        }
         let diagonal = r(pivots[i], pivots[i]);
         r_inverse[i][i] = 1.0 / diagonal;
         // the column is read in other rows of r_inverse as it is written
@@ -122,18 +133,21 @@ fn least_squares(
     }
     let mut inverse = vec![vec![0.0; k]; k];
     for a in 0..m {
+        if evaluation.out_of_time_for(m * m) {
+            return None;
+        }
         for b in 0..m {
             inverse[order[pivots[a]]][order[pivots[b]]] =
                 (0..m).map(|c| r_inverse[a][c] * r_inverse[b][c]).sum();
         }
     }
 
-    LeastSquares {
+    Some(LeastSquares {
         beta,
         inverse,
         kept,
         ss_res: y[kept.min(n)..].iter().map(|v| v * v).sum(),
-    }
+    })
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -367,12 +381,14 @@ struct RegResult {
 
 /// Core linear regression for any number of predictors.
 /// Design matrix columns: [1, x_1, x_2, ..., x_p] (or [x_1, ..., x_p] if !const_term).
+/// None when there are no columns, or no time.
 fn linear_regression(
     y: &[f64],
     x: &[Vec<f64>],
     p: usize,
     const_term: bool,
     compute_stats: bool,
+    evaluation: &mut Evaluation,
 ) -> Option<RegResult> {
     let n = y.len();
     let k = p + const_term as usize; // number of parameters
@@ -415,7 +431,7 @@ fn linear_regression(
         .chain(x_columns)
         .collect();
 
-    let solution = least_squares(columns, &sizes, y.to_vec(), const_term);
+    let solution = least_squares(columns, &sizes, y.to_vec(), const_term, evaluation)?;
     // beta[0] = intercept of the centered model (if const), beta[1..] = β_1..β_p
     let beta = &solution.beta;
 
@@ -626,9 +642,30 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        match linear_regression(&data.y, &data.x, data.p, const_term, stats) {
-            Some(reg) => build_output_array(reg, stats),
-            None => CalcResult::new_error(Error::NUM, cell, "LINEST: singular matrix".to_string()),
+        match self.regression("LINEST", &data, const_term, stats, cell) {
+            Ok(reg) => build_output_array(reg, stats),
+            Err(e) => e,
+        }
+    }
+
+    /// The regression of `data` for `function`, or why there is none.
+    fn regression(
+        &mut self,
+        function: &str,
+        data: &RegressionData,
+        const_term: bool,
+        stats: bool,
+        cell: CellReferenceIndex,
+    ) -> Result<RegResult, CalcResult> {
+        let evaluation = &mut self.evaluation;
+        match linear_regression(&data.y, &data.x, data.p, const_term, stats, evaluation) {
+            Some(reg) => Ok(reg),
+            None if evaluation.ran_out => Err(not_in_time(cell)),
+            None => Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                format!("{function}: singular matrix"),
+            )),
         }
     }
 
@@ -675,8 +712,8 @@ impl<'a> Model<'a> {
         }
         data.y = data.y.iter().map(|&v| v.ln()).collect();
 
-        match linear_regression(&data.y, &data.x, data.p, const_term, stats) {
-            Some(mut reg) => {
+        match self.regression("LOGEST", &data, const_term, stats, cell) {
+            Ok(mut reg) => {
                 // Transform coefficients: exp(each)
                 for c in &mut reg.coeffs {
                     *c = c.exp();
@@ -684,7 +721,7 @@ impl<'a> Model<'a> {
                 // Stats rows (rows 1-4) are about the log-linear fit, not transformed
                 build_output_array(reg, stats)
             }
-            None => CalcResult::new_error(Error::NUM, cell, "LOGEST: singular matrix".to_string()),
+            Err(e) => e,
         }
     }
 
@@ -714,15 +751,9 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let reg = match linear_regression(&data.y, &data.x, data.p, const_term, false) {
-            Some(r) => r,
-            None => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "TREND: singular matrix".to_string(),
-                )
-            }
+        let reg = match self.regression("TREND", &data, const_term, false, cell) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
 
         // Rebuild beta in internal order: [β_0, β_1, ..., β_p]
@@ -773,15 +804,9 @@ impl<'a> Model<'a> {
         }
         data.y = data.y.iter().map(|&v| v.ln()).collect();
 
-        let reg = match linear_regression(&data.y, &data.x, data.p, const_term, false) {
-            Some(r) => r,
-            None => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "GROWTH: singular matrix".to_string(),
-                )
-            }
+        let reg = match self.regression("GROWTH", &data, const_term, false, cell) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
 
         let beta_log = reconstruct_beta(&reg.coeffs, const_term, data.p);
