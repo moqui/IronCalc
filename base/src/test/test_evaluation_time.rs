@@ -6,7 +6,10 @@
 
 use std::time::Duration;
 
-use crate::cf_types::CfRuleInput;
+use crate::cf_types::{
+    CfRuleInput, Cfvo, ColorScaleThreshold, Icon, IconThreshold, PeriodType, TextOperator,
+    ValueOperator,
+};
 use crate::test::util::new_empty_model;
 use crate::types::Color;
 use crate::Model;
@@ -133,6 +136,166 @@ fn the_conditional_formats_read_the_values_that_came_in_time() {
     assert_eq!(model._get_text("B2"), "#CALC!");
     let style = model.get_extended_style_for_cell(0, 1, 2).unwrap();
     assert_eq!(style.style.fill.color, Color::Rgb("#FF0000".to_string()));
+}
+
+/// Conditional formats of each kind over 300 rows of numbers, texts, dates,
+/// errors and empty cells, evaluated with `limit`.
+fn model_with_rules<'a>(limit: Option<Duration>) -> Model<'a> {
+    let mut model = new_empty_model();
+    for row in 1..=300 {
+        model._set(&format!("A{row}"), &(row * 37 % 101).to_string());
+        model._set(&format!("B{row}"), ["", "open", "closed"][row % 3]);
+        model._set(&format!("C{row}"), "=IF(MOD(ROW(),7)=0,1/0,A1*2)");
+        model._set(&format!("D{row}"), "=TODAY()");
+    }
+    let (format, stop_if_true) = (super::conditional_formatting::red_fill(), false);
+    let color = |rgb: &str| Color::Rgb(rgb.to_string());
+    let formula = |text: &str| CfRuleInput::Formula {
+        formula: text.to_string(),
+        format: format.clone(),
+        stop_if_true,
+    };
+    let mut add = |range: &str, rule: CfRuleInput| {
+        model.add_conditional_formatting(0, range, rule).unwrap();
+    };
+    add(
+        "A1:A40",
+        CfRuleInput::ColorScale {
+            thresholds: [
+                (Cfvo::Min, "#FF0000"),
+                (Cfvo::Formula("=$A$2".to_string()), "#00FF00"),
+            ]
+            .map(|(cfvo, rgb)| ColorScaleThreshold {
+                cfvo,
+                color: color(rgb),
+            })
+            .to_vec(),
+        },
+    );
+    add(
+        "A41:A80 C41:C80",
+        CfRuleInput::DataBar {
+            min: Some(Cfvo::Min),
+            max: Some(Cfvo::Percentile(90.0)),
+            positive_color: color("#0000FF"),
+            negative_color: color("#FF0000"),
+            is_gradient: true,
+            show_value: true,
+        },
+    );
+    add(
+        "A81:A120",
+        CfRuleInput::IconSet {
+            thresholds: [(Icon::ArrowDown, 0.0), (Icon::ArrowUp, 50.0)]
+                .map(|(icon, percent)| IconThreshold {
+                    icon,
+                    cfvo: Cfvo::Percent(percent),
+                    color: color("#00FF00"),
+                    is_strict: false,
+                })
+                .to_vec(),
+            show_value: true,
+        },
+    );
+    add(
+        "A121:A160",
+        CfRuleInput::CellIs {
+            operator: ValueOperator::GreaterThan,
+            formula: "=$A$3".to_string(),
+            formula2: None,
+            format: format.clone(),
+            stop_if_true,
+        },
+    );
+    add("A161:A200", formula("=AND($A161>10,MOD(ROW(),2)=0)"));
+    add(
+        "A201:A240",
+        CfRuleInput::Top10 {
+            rank: 5,
+            percent: false,
+            format: format.clone(),
+            stop_if_true,
+        },
+    );
+    add(
+        "A241:A300",
+        CfRuleInput::AboveAverage {
+            format: format.clone(),
+            stop_if_true,
+        },
+    );
+    add(
+        "B1:B100",
+        CfRuleInput::Text {
+            operator: TextOperator::Contains,
+            value: "open".to_string(),
+            format: format.clone(),
+            stop_if_true,
+        },
+    );
+    add(
+        "B101:B200",
+        CfRuleInput::Blanks {
+            format: format.clone(),
+            stop_if_true,
+        },
+    );
+    add(
+        "C81:C200",
+        CfRuleInput::Errors {
+            format: format.clone(),
+            stop_if_true,
+        },
+    );
+    add(
+        "C201:C300",
+        CfRuleInput::DuplicateValues {
+            format: format.clone(),
+            stop_if_true,
+        },
+    );
+    add(
+        "D1:D300",
+        CfRuleInput::TimePeriod {
+            time_period: PeriodType::Today,
+            date1: None,
+            date2: None,
+            format: format.clone(),
+            stop_if_true,
+        },
+    );
+    model.set_evaluation_time_limit(limit);
+    model.evaluate();
+    model
+}
+
+/// What the conditional formats draw in each cell.
+fn drawn(model: &Model) -> Vec<String> {
+    (1..=300)
+        .flat_map(|row| (1..=4).map(move |column| (row, column)))
+        .map(|(row, column)| {
+            let style = model.get_extended_style_for_cell(0, row, column).unwrap();
+            let fill = style.style.fill;
+            format!("{fill:?} {:?} {:?}", style.icon, style.data_bar)
+        })
+        .collect()
+}
+
+#[test]
+fn conditional_formats_done_in_time_draw_the_same_as_with_no_limit() {
+    let expected = drawn(&model_with_rules(None));
+    let kinds: std::collections::HashSet<&String> = expected.iter().collect();
+    assert!(kinds.len() > 10, "{kinds:?}");
+    let mut model = model_with_rules(Some(Duration::from_secs(60)));
+    assert!(drawn(&model) == expected);
+    assert!(model.late_cells().is_empty());
+    // and after a change, and when they are drawn alone
+    model._set("F1", "1");
+    model.evaluate_changes();
+    assert!(drawn(&model) == expected);
+    model.set_theme(model.get_theme());
+    assert!(drawn(&model) == expected);
+    assert!(model.late_cells().is_empty());
 }
 
 #[test]

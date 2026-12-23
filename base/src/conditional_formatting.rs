@@ -138,7 +138,16 @@ impl<'a> Model<'a> {
     /// Iterates every worksheet's CF rules in priority order (lowest priority number,
     /// processed last). The result for each cell is stored in
     /// `cf_cache` and consumed by `get_extended_style_for_cell`.
+    ///
+    /// The rules have the time limit of an evaluation ([`Model::set_evaluation_time_limit`]) for themselves: when it
+    /// is up, the rule at work stops at the cell it came to and those after it are not drawn.
     pub fn evaluate_conditional_formatting(&mut self) {
+        self.evaluation.wind_clock();
+        self.apply_cf_rules();
+        self.evaluation.stop_the_clock();
+    }
+
+    fn apply_cf_rules(&mut self) {
         self.cf_cache.clear();
         let sheet_count = self.workbook.worksheets.len();
         for sheet_idx in 0..sheet_count {
@@ -149,6 +158,9 @@ impl<'a> Model<'a> {
             // the first writer into cf_cache wins.
             cfs.sort_by_key(|cf| cf.priority);
             for cf in cfs {
+                if self.evaluation.out_of_time() {
+                    return;
+                }
                 let ranges = parse_sqref(&cf.range);
                 if ranges.is_empty() {
                     continue;
@@ -343,12 +355,16 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Collects all numeric values from the given set of ranges on `sheet`.
-    fn collect_numeric_values(&self, sheet: u32, ranges: &[(i32, i32, i32, i32)]) -> Vec<f64> {
+    /// Collects all numeric values from the given set of ranges on `sheet`, those come to in time: a rule with no time
+    /// left draws nothing from them.
+    fn collect_numeric_values(&mut self, sheet: u32, ranges: &[(i32, i32, i32, i32)]) -> Vec<f64> {
         let mut values = Vec::new();
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return values;
+                    }
                     if let Ok(CellValue::Number(n)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         values.push(n);
@@ -417,6 +433,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         let color = interpolate_color(v, &stops, &colors);
@@ -466,6 +485,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         let proportion = ((v - min_val) / span).clamp(0.0, 1.0);
@@ -509,6 +531,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         let idx = (compute_icon_index(v, &stops) as usize).min(n - 1);
@@ -557,6 +582,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         let mut count = 0u32;
@@ -609,6 +637,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         let matches = match operator {
@@ -659,6 +690,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         if (above && v > avg) || (!above && v < avg) {
@@ -709,6 +743,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         let matches = if bottom {
@@ -744,6 +781,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(CellValue::String(s)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         let cell_lower = s.to_lowercase();
@@ -812,12 +852,19 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for column in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     let ctx = CellReferenceIndex { sheet, row, column };
                     let matches = match self.evaluate_node_in_context(&node, ctx) {
                         CalcResult::Number(n) => n != 0.0,
                         CalcResult::Boolean(b) => b,
                         _ => false,
                     };
+                    if self.evaluation.ran_out {
+                        // cut, whatever it made of the error of that
+                        return;
+                    }
                     if matches {
                         self.update_cf_cache(
                             sheet,
@@ -843,6 +890,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
                         if let Some(k) = cell_value_key(&v) {
                             *counts.entry(k).or_insert(0) += 1;
@@ -854,6 +904,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
                         if let Some(k) = cell_value_key(&v) {
                             if counts.get(&k).copied().unwrap_or(0) == 1 {
@@ -1005,6 +1058,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         let day = v.floor();
@@ -1035,6 +1091,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
                         let key = cell_value_key(&v);
                         if let Some(k) = key {
@@ -1047,6 +1106,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
                         if let Some(k) = cell_value_key(&v) {
                             if counts.get(&k).copied().unwrap_or(0) > 1 {
@@ -1076,6 +1138,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     let is_blank = matches!(
                         self.get_cell_value_by_index(sheet, row, col),
                         Ok(CellValue::None)
@@ -1106,6 +1171,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
+                    if self.evaluation.out_of_time() {
+                        return;
+                    }
                     let is_error = self
                         .workbook
                         .worksheet(sheet)

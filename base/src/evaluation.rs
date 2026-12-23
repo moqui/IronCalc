@@ -525,18 +525,23 @@ impl Evaluation {
     /// Starts the clock of an evaluation, unless one it runs in has.
     fn start_clock(&mut self) {
         if self.clock_users == 0 {
-            self.ran_out = false;
-            self.work = 0;
-            self.deadline = self
-                .time_limit
-                .and_then(|limit| std::time::Instant::now().checked_add(limit));
+            self.wind_clock();
         }
         self.clock_users += 1;
     }
 
-    /// Ends the clock of the evaluation that runs: what reads the cells now, as the conditional formats do, is not
-    /// late. What ran out of time stays late.
-    fn stop_the_clock(&mut self) {
+    /// Gives what runs from here on the whole time limit: an evaluation, and after it the conditional formats, which
+    /// read the values as they came.
+    pub(crate) fn wind_clock(&mut self) {
+        self.ran_out = false;
+        self.work = 0;
+        self.deadline = self
+            .time_limit
+            .and_then(|limit| std::time::Instant::now().checked_add(limit));
+    }
+
+    /// Ends the clock that runs. What ran out of time stays late.
+    pub(crate) fn stop_the_clock(&mut self) {
         self.deadline = None;
         self.ran_out = false;
     }
@@ -619,6 +624,10 @@ impl<'a> Model<'a> {
     /// is looked at every so many nodes, cells and rows, so a function at work
     /// on an array of its own does not stop before it is done with it.
     ///
+    /// The conditional formats are read after that, and have as long again:
+    /// what they have not come to by then is not drawn, and no formula is late
+    /// for it.
+    ///
     /// An evaluation of the changes runs such a formula again only when its
     /// formula or what it read is written ([`Model::late_cells`]).
     pub fn set_evaluation_time_limit(&mut self, limit: Option<std::time::Duration>) {
@@ -673,8 +682,6 @@ impl<'a> Model<'a> {
         }
         self.evaluation.restarts_in_last_evaluation = log.restarts;
         self.dependencies.index_all();
-        // the rules are read with the values as they came: the clock is no longer theirs
-        self.evaluation.stop_the_clock();
         self.evaluate_conditional_formatting();
         // What the evaluation wrote is not news to the next one
         self.take_changes();
@@ -923,8 +930,6 @@ impl<'a> Model<'a> {
         for formula in &ran {
             self.dependencies.index(*formula);
         }
-        // the rules are read with the values as they came: the clock is no longer theirs
-        self.evaluation.stop_the_clock();
         self.evaluate_conditional_formatting();
         self.take_changes();
 
@@ -1457,6 +1462,13 @@ impl<'a> Model<'a> {
         self.evaluation.depth -= 1;
         if self.evaluation.unwinding {
             return CalcResult::EmptyCell;
+        }
+        if self.evaluation.ran_out && !self.evaluation.in_pass {
+            // A conditional format came to a formula no evaluation has run yet, and its time is up: the formula is
+            // left as it was, for the next evaluation
+            self.evaluation.stack.pop();
+            self.evaluation.cells.remove(&key);
+            return not_in_time(cell_reference);
         }
         // One that was running when the time was up did not finish, and one that came to a late formula's error (it
         // read one, or a formula that did) is late too: what it would come to is not known
