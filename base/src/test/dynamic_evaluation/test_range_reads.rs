@@ -132,6 +132,49 @@ fn a_whole_column_read_records_one_rectangle() {
     assert_eq!(range.row2, crate::constants::LAST_ROW);
 }
 
+// However often a formula reads a column, the column is on record once for it.
+#[test]
+fn a_whole_column_read_again_by_the_same_formula_records_nothing_more() {
+    let mut model = new_empty_model();
+    model._set("A1", "=SEQUENCE(1,1,SUM(D:D)+SUM(D:D)+MAX(D:D))");
+    model._set("B1", "=SEQUENCE(1,1,SUM(D:D)+SUM(D:D))");
+    model._set("D1", "1");
+    model.evaluate();
+    assert_eq!(model._get_text("A1"), "3");
+    assert_eq!(model._get_text("B1"), "2");
+    let roots: Vec<i32> = model
+        .evaluation
+        .seen_ranges
+        .iter()
+        .map(|range| range.root.column)
+        .collect();
+    assert_eq!(roots, [1, 2]);
+}
+
+// An array spilled over columns that several anchors summed: one restart puts
+// it before all of them.
+#[test]
+fn a_spill_into_columns_that_several_anchors_read_restarts_once() {
+    let mut model = new_empty_model();
+    for row in 1..=4 {
+        model._set(
+            &format!("A{row}"),
+            "=SEQUENCE(1,1,SUM(D:D)+COUNT(D:D)+SUM(E:E))",
+        );
+    }
+    model._set("C1", "=SEQUENCE(5,3)");
+    model.evaluate();
+    for row in 1..=4 {
+        // 40 and 45, and five numbers
+        assert_eq!(model._get_text(&format!("A{row}")), "90");
+    }
+    assert_eq!(model._get_text("E5"), "15");
+    assert_eq!(restarts(&model), 1);
+    assert_eq!(super::oracle::violations(&mut model), Vec::<String>::new());
+    model.evaluate();
+    assert_eq!(restarts(&model), 0);
+}
+
 // SUBTOTAL reads the cells in three places of its own: for the numbers, for
 // COUNT and for COUNTA. Each clips, down and across, to the used area of the
 // sheet that it reads: it visits the cells of that area and records one

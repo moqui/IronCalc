@@ -54,7 +54,7 @@ use crate::model::Model;
 use crate::names::ParsedDefinedName;
 use crate::sheet_data::Changes;
 use crate::stack::{address, used_apart, APART};
-use crate::types::{ArrayKind, Cell, Worksheet};
+use crate::types::{ArrayKind, Cell, FormulaValue, Worksheet};
 
 /// The hasher of the maps the evaluation keeps about positions. Their keys are
 /// three small integers and every formula looks several of them up, which
@@ -172,10 +172,14 @@ pub(crate) struct SeenRange {
 }
 
 impl SeenRange {
-    fn contains(&self, (sheet, row, column): CellKey) -> bool {
-        sheet == self.sheet
-            && (self.row1..=self.row2).contains(&row)
-            && (self.column1..=self.column2).contains(&column)
+    fn area(&self) -> Rect {
+        Rect {
+            sheet: self.sheet,
+            row1: self.row1,
+            column1: self.column1,
+            row2: self.row2,
+            column2: self.column2,
+        }
     }
 }
 
@@ -400,8 +404,11 @@ pub(crate) struct Evaluation {
     /// the root of the recursion the read was made in (the cell the driver was
     /// evaluating at the time), one record per kind.
     pub(crate) seen: HashMap<CellKey, SeenRecord, KeyBuild>,
-    /// Rectangles read as empty in one go, with their root (`SeenRange`).
+    /// Rectangles read as empty in one go, with their root (`SeenRange`), each
+    /// once for a root.
     pub(crate) seen_ranges: Vec<SeenRange>,
+    /// Those of the last root in `seen_ranges`.
+    root_ranges: HashSet<Rect, KeyBuild>,
     /// Set when the current pass must be abandoned. Every evaluation in
     /// progress then returns without storing anything.
     pub(crate) restart: Option<Restart>,
@@ -516,6 +523,7 @@ impl Default for Evaluation {
             circular: HashSet::default(),
             seen: HashMap::default(),
             seen_ranges: Vec::new(),
+            root_ranges: HashSet::default(),
             restart: None,
             in_pass: false,
             record_reads: false,
@@ -794,18 +802,17 @@ impl<'a> Model<'a> {
         let mut log = RestartLog::new();
         while let Some(restart) = self.run_pass(&log.circular, &formulas) {
             let marked = log.record(&restart, &mut self.evaluation.anchor_order);
+            let marked: HashSet<CellKey, KeyBuild> = marked.into_iter().map(key).collect();
+            let stale: HashSet<CellKey, KeyBuild> = match restart {
+                Restart::StaleCells(_, cells) => cells.into_iter().collect(),
+                _ => HashSet::default(),
+            };
             spills_before.retain(|(position, cell)| {
-                let dropped = match &restart {
-                    Restart::StaleCells(_, cells) => cells.contains(&key(*position)),
-                    _ => false,
-                };
                 let of_marked = match cell {
-                    Cell::SpillCell { a, .. } => marked
-                        .iter()
-                        .any(|m| m.sheet == position.sheet && (m.row, m.column) == *a),
+                    Cell::SpillCell { a, .. } => marked.contains(&(position.sheet, a.0, a.1)),
                     _ => false,
                 };
-                !dropped && !of_marked
+                !stale.contains(&key(*position)) && !of_marked
             });
             self.restore_dynamic_spills(&spills_before);
         }
@@ -1652,7 +1659,7 @@ impl<'a> Model<'a> {
             && !late
             && self.evaluation.ran_out
             && self.evaluation.restart.is_none()
-            && is_not_in_time(&self.stored_value(cell_reference))
+            && self.holds_not_in_time(cell_reference)
         {
             // There was time for the formula, not for writing its array
             self.set_late(cell_reference, cell.f);
@@ -1749,6 +1756,24 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Whether the formula cell holds the error of a formula there was no time
+    /// for.
+    fn holds_not_in_time(&self, cell_reference: CellReferenceIndex) -> bool {
+        match self.fetch_cell(cell_reference).as_deref() {
+            Some(
+                Cell::CellFormula {
+                    v: FormulaValue::Error { ei, d },
+                    ..
+                }
+                | Cell::ArrayFormula {
+                    v: FormulaValue::Error { ei, d },
+                    ..
+                },
+            ) => *ei == Error::CALC && d.m == NOT_IN_TIME,
+            _ => false,
+        }
+    }
+
     /// A read closed a loop at `from`: every cell on the stack from `from` to the
     /// top is on the loop. They all store `#CIRC!`, whatever their formula would
     /// have made of the error, so that the verdict does not depend on where the
@@ -1789,15 +1814,23 @@ impl<'a> Model<'a> {
         {
             return;
         }
-        if let Some(root) = self.evaluation.root {
-            self.evaluation.seen_ranges.push(SeenRange {
-                root,
-                sheet,
-                row1,
-                column1,
-                row2,
-                column2,
-            });
+        let Some(root) = self.evaluation.root else {
+            return;
+        };
+        let range = SeenRange {
+            root,
+            sheet,
+            row1,
+            column1,
+            row2,
+            column2,
+        };
+        let state = &mut self.evaluation;
+        if state.seen_ranges.last().map(|last| last.root) != Some(root) {
+            state.root_ranges.clear();
+        }
+        if state.root_ranges.insert(range.area()) {
+            state.seen_ranges.push(range);
         }
     }
 
@@ -1842,52 +1875,82 @@ impl<'a> Model<'a> {
     }
 
     /// Checks, on behalf of the dynamic anchor about to commit, whether writing
-    /// spill cells at `writes` and removing its own spill cells at `clears` would
-    /// contradict what a formula read earlier in this pass. If so, the pass is
-    /// abandoned so that it can start again with the anchor first, and `true`
-    /// is returned: the anchor must not write anything. When every contradicted
-    /// read was made on the anchor's own behalf, the anchor is circular, unless
-    /// only the removals contradict: then the cells were stale, and they go.
+    /// its array of `width` columns and `height` rows, or removing its own spill
+    /// cells at `clears`, would contradict what a formula read earlier in this
+    /// pass. If so, the pass is abandoned so that it can start again with the
+    /// anchor first, and `true` is returned: the anchor must not write anything.
+    /// When every contradicted read was made on the anchor's own behalf, the
+    /// anchor is circular, unless only the removals contradict: then the cells
+    /// were stale, and they go.
     pub(crate) fn spill_contradicts_a_read(
         &mut self,
         anchor: CellReferenceIndex,
-        writes: &[CellKey],
+        (width, height): (i32, i32),
         clears: &[CellKey],
     ) -> bool {
         if !self.evaluation.in_pass {
             return false;
         }
+        let ranges = self.evaluation.seen_ranges.len();
+        self.evaluation.out_of_time_for_cells(ranges);
+        let CellReferenceIndex { sheet, row, column } = anchor;
+        let (last_row, last_column) = (row + height - 1, column + width - 1);
+        // The cells it writes beside its own: those to the right of the anchor,
+        // and those of the rows below it
+        let writes: Vec<Rect> = [(row, column + 1, row), (row + 1, column, last_row)]
+            .into_iter()
+            .map(|(row1, column1, row2)| Rect {
+                sheet,
+                row1,
+                column1,
+                row2,
+                column2: last_column,
+            })
+            .filter(|area| area.row1 <= area.row2 && area.column1 <= area.column2)
+            .collect();
         let seen = &self.evaluation.seen;
-        let ranges = &self.evaluation.seen_ranges;
-        let contradicted_by_writes: Vec<CellReferenceIndex> = writes
-            .iter()
-            .filter_map(|p| seen.get(p).and_then(|record| record.empty))
-            .chain(writes.iter().flat_map(|p| {
-                ranges
-                    .iter()
-                    .filter(move |range| range.contains(*p))
-                    .map(|range| range.root)
-            }))
-            .collect();
-        let contradicted_by_clears: Vec<CellReferenceIndex> = clears
-            .iter()
-            .filter_map(|p| seen.get(p).and_then(|record| record.occupied))
-            .collect();
-        if contradicted_by_writes.is_empty() && contradicted_by_clears.is_empty() {
-            return false;
-        }
+        // The cells that read what changes now, each once, in the order found
+        let mut found: HashSet<CellKey, KeyBuild> = HashSet::default();
         let mut readers: Vec<CellReferenceIndex> = Vec::new();
-        for root in contradicted_by_writes.iter().chain(&contradicted_by_clears) {
-            if *root != anchor && !readers.contains(root) {
-                readers.push(*root);
+        let mut contradicted = |root: CellReferenceIndex| {
+            if root != anchor && found.insert(key(root)) {
+                readers.push(root);
             }
+        };
+        let mut by_writes = false;
+        for area in &writes {
+            for r in area.row1..=area.row2 {
+                for c in area.column1..=area.column2 {
+                    if let Some(root) = seen.get(&(sheet, r, c)).and_then(|record| record.empty) {
+                        contradicted(root);
+                        by_writes = true;
+                    }
+                }
+            }
+        }
+        for range in &self.evaluation.seen_ranges {
+            let read = range.area();
+            if writes.iter().any(|area| read.intersects(area)) {
+                contradicted(range.root);
+                by_writes = true;
+            }
+        }
+        let mut by_clears = false;
+        for position in clears {
+            if let Some(root) = seen.get(position).and_then(|record| record.occupied) {
+                contradicted(root);
+                by_clears = true;
+            }
+        }
+        if !by_writes && !by_clears {
+            return false;
         }
         self.evaluation.restart = Some(if !readers.is_empty() {
             Restart::Conflict { anchor, readers }
-        } else if contradicted_by_writes.is_empty() {
-            Restart::StaleCells(anchor, clears.to_vec())
-        } else {
+        } else if by_writes {
             Restart::SelfContradiction(anchor)
+        } else {
+            Restart::StaleCells(anchor, clears.to_vec())
         });
         true
     }

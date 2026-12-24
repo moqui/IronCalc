@@ -452,3 +452,23 @@ fn an_array_that_was_late_is_written_once_there_is_time() {
     assert_eq!(model._get_text("J3000"), "2");
     assert!(late(&model).is_empty());
 }
+
+/// The formula takes no time, the 20,000 cells of its array do.
+#[test]
+fn an_array_there_was_no_time_to_write_is_late_whatever_its_sheet_is_called() {
+    for name in ["Sheet1", "Übersicht"] {
+        let mut model = new_empty_model();
+        model.rename_sheet_by_index(0, name).unwrap();
+        model
+            .set_user_input(0, 1, 1, "=SEQUENCE(20000)".to_string())
+            .unwrap();
+        model.set_evaluation_time_limit(Some(Duration::ZERO));
+        model.evaluate();
+        assert_eq!(model._get_text_at(0, 1, 1), "#CALC!", "{name}");
+        assert_eq!(late(&model), ["A1"], "{name}");
+        model.set_evaluation_time_limit(Some(Duration::from_secs(60)));
+        model.evaluate();
+        assert_eq!(model._get_text_at(0, 20_000, 1), "20000", "{name}");
+        assert!(late(&model).is_empty(), "{name}");
+    }
+}
