@@ -5,7 +5,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    functions::math_and_trigonometry::array_size::{check_size, size_of, Building},
+    functions::math_and_trigonometry::array_size::{size_of, Building},
     model::Model,
 };
 
@@ -37,7 +37,7 @@ impl<'a> Model<'a> {
 
         let columns = arrays.iter().map(|a| a.first().map_or(0, Vec::len)).sum();
         let from = arrays.iter().map(|a| size_of(a)).max().unwrap_or(0);
-        if let Err(error) = check_size(max_rows, columns, from, cell) {
+        if let Err(error) = self.evaluation.check_size(max_rows, columns, from, cell) {
             return error;
         }
 
@@ -95,7 +95,7 @@ impl<'a> Model<'a> {
 
         let rows = arrays.iter().map(Vec::len).sum();
         let from = arrays.iter().map(|a| size_of(a)).max().unwrap_or(0);
-        if let Err(error) = check_size(rows, max_cols, from, cell) {
+        if let Err(error) = self.evaluation.check_size(rows, max_cols, from, cell) {
             return error;
         }
 

@@ -32,7 +32,7 @@ use crate::{
         lexer::is_likely_date_number_format,
     },
     functions::{
-        math_and_trigonometry::array_size::too_big,
+        math_and_trigonometry::array_size::{bytes_of, size, size_of, text_of, too_big, NODE},
         text::{limit_text, makes_text},
         Function,
     },
@@ -1010,7 +1010,10 @@ impl<'a> Model<'a> {
             row: 1,
             column: 1,
         };
-        match self.evaluate_node_in_context(&node, context_index) {
+        let held = self.evaluation.held;
+        let result = self.evaluate_node_in_context(&node, context_index);
+        self.evaluation.held = held;
+        match result {
             CalcResult::Number(n) => Some(n),
             _ => None,
         }
@@ -1042,13 +1045,31 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> CalcResult {
-        use Node::*;
         if self.evaluation.out_of_time() {
             return crate::evaluation::not_in_time(cell);
         }
+        if self.evaluation.refuse_when_full() {
+            return CalcResult::new_error(Error::ERROR, cell, String::new());
+        }
+        let held = self.evaluation.held;
+        let result = self.evaluate_node(node, cell);
+        // What the node held is let go of, but for what it came to
+        self.evaluation.held = held;
+        if let CalcResult::Array(array) = &result {
+            self.evaluation.out_of_time_for_cells(size_of(array));
+            if !self.evaluation.hold(bytes_of(&result)) {
+                return CalcResult::new_error(Error::ERROR, cell, String::new());
+            }
+        }
+        result
+    }
+
+    /// What [`Model::evaluate_node_or_union`] gives, whatever it holds.
+    fn evaluate_node(&mut self, node: &Node, cell: CellReferenceIndex) -> CalcResult {
+        use Node::*;
         match room() {
             Room::Enough => {}
-            Room::Low => return with_room(|| self.evaluate_node_or_union(node, cell)),
+            Room::Low => return with_room(|| self.evaluate_node(node, cell)),
             Room::None => {
                 return CalcResult::new_error(
                     Error::NUM,
@@ -1984,7 +2005,8 @@ impl<'a> Model<'a> {
 
     /// What is read of a range that has more cells than there is memory for:
     /// an error in its place, and the formula that reads it is the same error,
-    /// whatever it makes of it. None for one that fits.
+    /// whatever it makes of it. None for one that fits, which is then held
+    /// (`Evaluation::hold`), and none for one there is no time for.
     pub(crate) fn unread(
         &mut self,
         left: CellReferenceIndex,
@@ -1992,9 +2014,37 @@ impl<'a> Model<'a> {
     ) -> Option<Vec<Vec<ArrayNode>>> {
         let height = (right.row - left.row + 1).max(0) as usize;
         let width = (right.column - left.column + 1).max(0) as usize;
-        let (error, message) = too_big(height, width)?;
-        self.evaluation.refused = Some((error.clone(), message));
-        Some(vec![vec![ArrayNode::Error(error)]])
+        if let Some(refused) = too_big(height, width) {
+            self.evaluation.refused = Some(refused);
+        } else if self
+            .evaluation
+            .hold(size(height, width).saturating_mul(NODE))
+        {
+            return None;
+        }
+        Some(vec![vec![ArrayNode::Error(Error::ERROR)]])
+    }
+
+    /// `unread` for a reader that keeps so many bytes of each cell and makes no
+    /// array of them. The error it is, for one that does not fit.
+    pub(crate) fn keep_range(
+        &mut self,
+        left: CellReferenceIndex,
+        right: CellReferenceIndex,
+        bytes: usize,
+        cell: CellReferenceIndex,
+    ) -> Result<(), CalcResult> {
+        let height = (right.row - left.row + 1).max(0) as usize;
+        let width = (right.column - left.column + 1).max(0) as usize;
+        if let Some(refused) = too_big(height, width) {
+            self.evaluation.refused = Some(refused);
+        } else if self
+            .evaluation
+            .hold(height.saturating_mul(width).saturating_mul(bytes))
+        {
+            return Ok(());
+        }
+        Err(CalcResult::new_error(Error::ERROR, cell, String::new()))
     }
 
     /// Evaluates all cells in a given range and returns the results in a 2D vector.
@@ -2011,9 +2061,19 @@ impl<'a> Model<'a> {
         let mut result = Vec::with_capacity(height);
         for row in left.row..=right.row {
             let mut row_result = Vec::with_capacity(width);
+            let mut text = 0;
             self.read_row(left.sheet, row, left.column, right.column, &mut |value| {
+                text += text_of(&value);
                 row_result.push(value)
             });
+            if self.evaluation.ran_out {
+                // The row may be cut short: the formula is late, whatever it
+                // makes of this
+                return vec![vec![ArrayNode::Error(Error::CALC)]];
+            }
+            if text > 0 && !self.evaluation.hold(text) {
+                return vec![vec![ArrayNode::Error(Error::ERROR)]];
+            }
             result.push(row_result);
         }
         result
@@ -2033,11 +2093,13 @@ impl<'a> Model<'a> {
         left: CellReferenceIndex,
         right: CellReferenceIndex,
     ) -> Option<Vec<f64>> {
+        let held = self.evaluation.held;
         if self.unread(left, right).is_some() {
             return None;
         }
         let width = (right.column - left.column + 1).max(0) as usize;
         let height = (right.row - left.row + 1).max(0) as usize;
+        self.evaluation.held = held + width * height * std::mem::size_of::<f64>();
         let mut numbers = Vec::with_capacity(width * height);
         let mut only_numbers = true;
         for row in left.row..=right.row {
@@ -2062,7 +2124,8 @@ impl<'a> Model<'a> {
                     _ => only_numbers = false,
                 },
             );
-            if !only_numbers {
+            if !only_numbers || self.evaluation.ran_out {
+                self.evaluation.held = held;
                 return None;
             }
         }
@@ -2150,8 +2213,14 @@ impl<'a> Model<'a> {
         last_column: i32,
         visit: &mut impl FnMut(RangeValue<'_>) -> bool,
     ) -> bool {
-        // A long range is put down when the time is up, looked at every 64 rows
-        if row & 63 == 0 && self.evaluation.out_of_time() {
+        // A long range is put down when the time is up: a wide row counts for
+        // its cells, and of narrow ones every 64th for all 64
+        let width = (last_column - first_column + 1).max(1) as usize;
+        if width >= 64 {
+            if self.evaluation.out_of_time_for_cells(width) {
+                return false;
+            }
+        } else if row & 63 == 0 && self.evaluation.out_of_time_for_cells(64 * width) {
             return false;
         }
         if self.evaluation.restart.is_none() && !self.evaluation.unwinding {

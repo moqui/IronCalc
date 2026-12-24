@@ -6,7 +6,7 @@ mod map_reduce;
 mod scan;
 mod switch;
 
-use crate::functions::math_and_trigonometry::array_size::{check_size, size, Building};
+use crate::functions::math_and_trigonometry::array_size::{size, Building};
 use crate::{
     arithmetic::bcast_idx,
     calc_result::CalcResult,
@@ -169,7 +169,7 @@ impl<'a> Model<'a> {
         let from = size(cond_rows, cond_cols)
             .max(size(true_rows, true_cols))
             .max(size(false_rows, false_cols));
-        if let Err(error) = check_size(max_rows, max_cols, from, cell) {
+        if let Err(error) = self.evaluation.check_size(max_rows, max_cols, from, cell) {
             return error;
         }
         let mut building = Building::default();
@@ -264,7 +264,7 @@ impl<'a> Model<'a> {
         let max_cols = value_cols.max(fb_cols);
 
         let from = size(value_rows, value_cols).max(size(fb_rows, fb_cols));
-        if let Err(error) = check_size(max_rows, max_cols, from, cell) {
+        if let Err(error) = self.evaluation.check_size(max_rows, max_cols, from, cell) {
             return error;
         }
         let mut building = Building::default();

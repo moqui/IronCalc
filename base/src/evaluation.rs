@@ -49,6 +49,7 @@ use crate::expressions::parser::Node;
 use crate::expressions::token::Error;
 use crate::expressions::types::Area;
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::math_and_trigonometry::array_size::{check_size, size, MAX_HELD, NODE};
 use crate::model::Model;
 use crate::names::ParsedDefinedName;
 use crate::sheet_data::Changes;
@@ -435,8 +436,18 @@ pub(crate) struct Evaluation {
     /// from the top once the recursion has unwound.
     pub(crate) unwinding: bool,
     /// Why the formula that runs is an error, whatever comes of it: it asked
-    /// for a range that is too large (`Model::unread`).
+    /// for a range that is too large (`Model::unread`), or for more arrays at
+    /// once than there is memory for (`Evaluation::hold`).
     pub(crate) refused: Option<(Error, String)>,
+    /// The bytes of the arrays that the formulas running now hold: the ones
+    /// a formula has made so far and still needs, and those of the formulas
+    /// that wait for it. `Model::evaluate_node_or_union` lets go of what a
+    /// node held when the node is done, but for its result.
+    pub(crate) held: usize,
+    /// The bytes of the cells that arrays have been spilled into in this pass.
+    spilled: usize,
+    /// The most of both together (`Model::set_evaluation_memory_limit`).
+    memory_limit: usize,
     /// How deep the lambdas of the formula that runs have called one another.
     pub(crate) lambda_depth: usize,
     /// How long an evaluation may take (`Model::set_evaluation_time_limit`):
@@ -444,9 +455,9 @@ pub(crate) struct Evaluation {
     time_limit: Option<std::time::Duration>,
     /// When the evaluation that runs now ends, by `time_limit`.
     deadline: Option<std::time::Instant>,
-    /// The evaluations running now, one inside another: the outermost keeps
-    /// the clock.
-    clock_users: usize,
+    /// Set while an evaluation runs. One that finds it set comes after an
+    /// evaluation that did not end, but panicked.
+    running: bool,
     /// The nodes evaluated and the cells and rows read since the clock was
     /// last looked at.
     work: u32,
@@ -465,6 +476,9 @@ const WORK_PER_LOOK: u32 = 1024;
 
 /// The multiplications of a matrix function that count as one cell read.
 const PRODUCTS_PER_WORK: usize = 64;
+
+/// The cells of a range that count as one node evaluated.
+const CELLS_PER_WORK: usize = 16;
 
 /// What a formula holds that its evaluation had no time for.
 pub(crate) const NOT_IN_TIME: &str = "Not calculated in time";
@@ -513,10 +527,13 @@ impl Default for Evaluation {
             stack_base: 0,
             unwinding: false,
             refused: None,
+            held: 0,
+            spilled: 0,
+            memory_limit: MAX_HELD,
             lambda_depth: 0,
             time_limit: None,
             deadline: None,
-            clock_users: 0,
+            running: false,
             work: 0,
             ran_out: false,
             late: HashSet::default(),
@@ -525,14 +542,6 @@ impl Default for Evaluation {
 }
 
 impl Evaluation {
-    /// Starts the clock of an evaluation, unless one it runs in has.
-    fn start_clock(&mut self) {
-        if self.clock_users == 0 {
-            self.wind_clock();
-        }
-        self.clock_users += 1;
-    }
-
     /// Gives what runs from here on the whole time limit: an evaluation, and after it the conditional formats, which
     /// read the values as they came.
     pub(crate) fn wind_clock(&mut self) {
@@ -549,11 +558,59 @@ impl Evaluation {
         self.ran_out = false;
     }
 
-    fn stop_clock(&mut self) {
-        self.clock_users = self.clock_users.saturating_sub(1);
-        if self.clock_users == 0 {
-            self.deadline = None;
+    /// Counts bytes that the formula running now is about to hold. False when
+    /// that is more than there is memory for: the formula is then an error,
+    /// and what it still has to evaluate is left.
+    pub(crate) fn hold(&mut self, bytes: usize) -> bool {
+        self.held = self.held.saturating_add(bytes);
+        !self.refuse_when_full()
+    }
+
+    /// Whether the formulas running now hold more than there is memory for: the
+    /// one that runs is then an error, whatever it makes of what it reads.
+    #[inline]
+    pub(crate) fn refuse_when_full(&mut self) -> bool {
+        let full = self.held.saturating_add(self.spilled) > self.memory_limit;
+        if full && self.refused.is_none() {
+            self.refused = Some((
+                Error::ERROR,
+                "The arrays of the formula need more memory than there is".to_string(),
+            ));
         }
+        full
+    }
+
+    /// Checks the size of an array before it is put together from others
+    /// (`array_size::check_size`), and that there is memory for it beside what
+    /// is held. It is held once it is made.
+    pub(crate) fn check_size(
+        &mut self,
+        rows: usize,
+        columns: usize,
+        from: usize,
+        cell: CellReferenceIndex,
+    ) -> Result<(), CalcResult> {
+        check_size(rows, columns, from, cell)?;
+        let held = self.held;
+        let fits = self.hold(size(rows, columns).saturating_mul(NODE));
+        self.held = held;
+        if fits {
+            Ok(())
+        } else {
+            Err(CalcResult::new_error(Error::ERROR, cell, String::new()))
+        }
+    }
+
+    /// Counts the cells that an array is about to be spilled into. False when
+    /// there is no memory for them.
+    fn spill(&mut self, cells: usize) -> bool {
+        let bytes = cells.saturating_mul(std::mem::size_of::<Cell>());
+        let all = self.spilled.saturating_add(bytes);
+        if all > self.memory_limit {
+            return false;
+        }
+        self.spilled = all;
+        true
     }
 
     /// Whether the evaluation that runs is past its deadline, one more node,
@@ -577,6 +634,17 @@ impl Evaluation {
     /// about so many multiplications.
     pub(crate) fn out_of_time_for(&mut self, products: usize) -> bool {
         let work = u32::try_from(products / PRODUCTS_PER_WORK).unwrap_or(u32::MAX);
+        self.work = self.work.saturating_add(work).min(WORK_PER_LOOK);
+        self.out_of_time()
+    }
+
+    /// `out_of_time` for so many cells of a range, read in one go.
+    #[inline]
+    pub(crate) fn out_of_time_for_cells(&mut self, cells: usize) -> bool {
+        if self.deadline.is_none() {
+            return false;
+        }
+        let work = u32::try_from(cells / CELLS_PER_WORK).unwrap_or(u32::MAX);
         self.work = self.work.saturating_add(work).min(WORK_PER_LOOK);
         self.out_of_time()
     }
@@ -621,11 +689,38 @@ impl<'a> Model<'a> {
     /// `#CIRC!` and keeps no spill cells: its stale cells are dropped when it
     /// is marked, so there is nothing of it to read or to contradict.
     pub fn evaluate(&mut self) {
-        self.evaluation.start_clock();
+        self.begin();
+        self.evaluate_everything();
+        self.end();
+    }
+
+    /// Starts an evaluation and its clock. The one before may not have ended
+    /// (it panicked): what it left is forgotten, and this one runs every
+    /// formula.
+    fn begin(&mut self) {
+        if self.evaluation.running {
+            self.dependencies.ready = false;
+            self.evaluation.in_pass = false;
+            self.evaluation.root = None;
+            self.evaluation.depth = 0;
+            self.evaluation.lambda_depth = 0;
+            self.evaluation.refused = None;
+        }
+        self.evaluation.running = true;
+        self.evaluation.held = 0;
+        self.evaluation.spilled = 0;
+        self.evaluation.wind_clock();
+    }
+
+    fn end(&mut self) {
+        self.evaluation.running = false;
+        self.evaluation.deadline = None;
+    }
+
+    fn evaluate_everything(&mut self) {
         // A full evaluation runs every formula: those late before too
         self.evaluation.late.clear();
         self.evaluate_passes();
-        self.evaluation.stop_clock();
     }
 
     /// How long an evaluation may take, `None` for as long as it needs. Past
@@ -645,6 +740,14 @@ impl<'a> Model<'a> {
     /// formula or what it read is written ([`Model::late_cells`]).
     pub fn set_evaluation_time_limit(&mut self, limit: Option<std::time::Duration>) {
         self.evaluation.time_limit = limit;
+    }
+
+    /// How much memory the arrays of an evaluation may take together, in bytes:
+    /// those that a formula holds while it runs, with those of the formulas
+    /// that wait for it, and the cells that arrays are spilled into. A formula
+    /// that needs more is `#ERROR!`. `None` is the limit a model starts with.
+    pub fn set_evaluation_memory_limit(&mut self, bytes: Option<usize>) {
+        self.evaluation.memory_limit = bytes.unwrap_or(MAX_HELD);
     }
 
     /// The formulas that hold `#CALC!` because an evaluation ran out of time,
@@ -726,9 +829,9 @@ impl<'a> Model<'a> {
     /// and when more than half of the formulas would run (and more than
     /// `FEW_FORMULAS`), since a full evaluation then costs less.
     pub fn evaluate_changes(&mut self) -> EvaluationChanges {
-        self.evaluation.start_clock();
+        self.begin();
         let changes = self.evaluate_changes_now();
-        self.evaluation.stop_clock();
+        self.end();
         changes
     }
 
@@ -979,7 +1082,7 @@ impl<'a> Model<'a> {
 
     /// `evaluate`, said as a change of everything.
     fn evaluate_all_changes(&mut self) -> EvaluationChanges {
-        self.evaluate();
+        self.evaluate_everything();
         EvaluationChanges {
             full: true,
             areas: Vec::new(),
@@ -1214,6 +1317,8 @@ impl<'a> Model<'a> {
         state.seen_ranges.clear();
         state.restart = None;
         state.depth = 0;
+        state.held = 0;
+        state.spilled = 0;
         state.unwinding = false;
         state.circular = circular_anchors.iter().copied().collect();
         state.in_pass = true;
@@ -1508,6 +1613,21 @@ impl<'a> Model<'a> {
         } else {
             result
         };
+        let result = match &result {
+            CalcResult::Array(array)
+                if self.evaluation.restart.is_none()
+                    && !self
+                        .evaluation
+                        .spill(array.len() * array.first().map_or(0, Vec::len)) =>
+            {
+                CalcResult::new_error(
+                    Error::SPILL,
+                    cell_reference,
+                    "The arrays of the workbook need more memory than there is".to_string(),
+                )
+            }
+            _ => result,
+        };
         let stored = if self.evaluation.restart.is_some() {
             // Abandoned pass: store nothing.
             Ok(())
@@ -1537,8 +1657,10 @@ impl<'a> Model<'a> {
             Arc::clone(&self.parsed_formulas[cell_reference.sheet as usize][formula as usize].0);
         let outer = self.evaluation.refused.take();
         let calls = std::mem::take(&mut self.evaluation.lambda_depth);
+        let held = self.evaluation.held;
         let result = self.evaluate_node_in_context(&node, cell_reference);
         let result = self.formula_result(result, cell_reference);
+        self.evaluation.held = held;
         self.evaluation.lambda_depth = calls;
         match std::mem::replace(&mut self.evaluation.refused, outer) {
             Some((error, message)) => CalcResult::new_error(error, cell_reference, message),

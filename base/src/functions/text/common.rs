@@ -1156,6 +1156,11 @@ impl<'a> Model<'a> {
                         "Ranges are in different sheets".into(),
                     );
                 }
+                if let Err(refused) =
+                    self.keep_range(left, right, std::mem::size_of::<String>(), cell)
+                {
+                    return refused;
+                }
                 for row in left.row..=right.row {
                     for column in left.column..=right.column {
                         match to_text(self.evaluate_cell(CellReferenceIndex {

@@ -163,6 +163,9 @@ impl<'a> Model<'a> {
                 // we need to convert the range into an array
                 let mut array = Vec::new();
                 for row in left.row..=right.row {
+                    if self.evaluation.ran_out {
+                        return Err(crate::evaluation::not_in_time(cell));
+                    }
                     let mut row_data = Vec::new();
                     for column in left.column..=right.column {
                         let value =

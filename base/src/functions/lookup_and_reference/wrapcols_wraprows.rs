@@ -1,4 +1,4 @@
-use crate::functions::math_and_trigonometry::array_size::{check_size, size, Building};
+use crate::functions::math_and_trigonometry::array_size::{size, Building};
 use crate::{
     calc_result::CalcResult,
     expressions::{
@@ -43,7 +43,10 @@ impl<'a> Model<'a> {
 
         let n = flat.len();
         let num_cols = n.div_ceil(wrap_count);
-        if let Err(error) = check_size(wrap_count, num_cols, size(1, n), cell) {
+        if let Err(error) = self
+            .evaluation
+            .check_size(wrap_count, num_cols, size(1, n), cell)
+        {
             return error;
         }
         let mut building = Building::default();
@@ -97,7 +100,10 @@ impl<'a> Model<'a> {
         };
 
         let rows = flat.len().div_ceil(wrap_count);
-        if let Err(error) = check_size(rows, wrap_count, size(1, flat.len()), cell) {
+        if let Err(error) = self
+            .evaluation
+            .check_size(rows, wrap_count, size(1, flat.len()), cell)
+        {
             return error;
         }
         let mut building = Building::default();

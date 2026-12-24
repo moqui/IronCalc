@@ -12,6 +12,14 @@ const MAX_SIZE: usize = 1_000_000;
 const MAX_COLUMNS: usize = if cfg!(test) { 4 } else { 64 };
 const MAX_ARRAY: usize = size(LAST_ROW as usize, MAX_COLUMNS);
 
+/// What the arrays of an evaluation take of memory together, in bytes, unless
+/// `Model::set_evaluation_memory_limit` says otherwise: the largest one and
+/// 16 whole columns more.
+pub(crate) const MAX_HELD: usize = (MAX_ARRAY + size(LAST_ROW as usize, 16)) * NODE;
+
+/// What an element of an array takes of memory, in bytes, without its text.
+pub(crate) const NODE: usize = std::mem::size_of::<ArrayNode>();
+
 /// The most bytes of text an array has in all.
 pub(crate) const MAX_ARRAY_TEXT: usize = 1024 * 1024 * 1024;
 
@@ -24,6 +32,25 @@ pub(crate) const fn size(rows: usize, columns: usize) -> usize {
 /// The `size` of an array that is there.
 pub(crate) fn size_of(array: &[Vec<ArrayNode>]) -> usize {
     size(array.len(), array.first().map_or(0, Vec::len))
+}
+
+/// What a result takes of memory while a formula holds it, in bytes: nothing
+/// to speak of but for an array.
+pub(crate) fn bytes_of(result: &CalcResult) -> usize {
+    let CalcResult::Array(array) = result else {
+        return 0;
+    };
+    let text: usize = array.iter().flatten().map(text_of).sum();
+    size_of(array).saturating_mul(NODE).saturating_add(text)
+}
+
+/// The bytes of text of an element.
+#[inline]
+pub(crate) fn text_of(element: &ArrayNode) -> usize {
+    match element {
+        ArrayNode::String(text) => text.len(),
+        _ => 0,
+    }
 }
 
 /// The error of an array that there is no memory for.
@@ -63,9 +90,7 @@ impl Building {
     /// memory for: it is then an error and no array.
     #[inline]
     pub(crate) fn counts(&mut self, element: &ArrayNode) -> bool {
-        if let ArrayNode::String(text) = element {
-            self.text += text.len();
-        }
+        self.text += text_of(element);
         self.text <= MAX_ARRAY_TEXT
     }
 

@@ -5,7 +5,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    functions::math_and_trigonometry::array_size::{check_size, size_of, Building},
+    functions::math_and_trigonometry::array_size::{size_of, Building},
     model::Model,
 };
 
@@ -53,7 +53,10 @@ impl<'a> Model<'a> {
             col_indices.push(idx);
         }
 
-        if let Err(error) = check_size(data.len(), col_indices.len(), size_of(&data), cell) {
+        if let Err(error) =
+            self.evaluation
+                .check_size(data.len(), col_indices.len(), size_of(&data), cell)
+        {
             return error;
         }
         let mut building = Building::default();
@@ -91,7 +94,10 @@ impl<'a> Model<'a> {
 
         let num_rows = data.len() as i64;
 
-        if let Err(error) = check_size(args.len() - 1, data[0].len(), size_of(&data), cell) {
+        if let Err(error) =
+            self.evaluation
+                .check_size(args.len() - 1, data[0].len(), size_of(&data), cell)
+        {
             return error;
         }
         let mut building = Building::default();

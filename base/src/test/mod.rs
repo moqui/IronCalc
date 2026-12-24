@@ -20,6 +20,7 @@ mod test_degrees_radians;
 mod test_drawings;
 mod test_ecma_ceiling;
 mod test_error_propagation;
+mod test_evaluation_memory;
 mod test_evaluation_time;
 mod test_fact_factdouble;
 mod test_fn_accrint;

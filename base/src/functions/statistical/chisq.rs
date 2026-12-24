@@ -278,6 +278,7 @@ impl<'a> Model<'a> {
         left: CellReferenceIndex,
         right: CellReferenceIndex,
     ) -> Result<Vec<Option<f64>>, CalcResult> {
+        self.keep_range(left, right, std::mem::size_of::<Option<f64>>(), left)?;
         let mut values = Vec::new();
         // Keep a slot for each non-number so paired samples stay aligned.
         // Read constants directly and stop at the first error or deadline.

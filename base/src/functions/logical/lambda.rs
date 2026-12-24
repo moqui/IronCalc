@@ -123,6 +123,7 @@ impl<'a> Model<'a> {
             bound_ids.push(raw_id);
         }
 
+        let held = self.evaluation.held;
         for (i, raw_id) in bound_ids.iter().enumerate() {
             let val = if i < values.len() {
                 values[i].clone()
@@ -137,6 +138,8 @@ impl<'a> Model<'a> {
         for raw_id in bound_ids {
             self.variable_stack.remove(&raw_id);
         }
+        // Called once for each element: what a call held is let go of
+        self.evaluation.held = held;
 
         result
     }

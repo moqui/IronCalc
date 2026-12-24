@@ -1,5 +1,6 @@
 use crate::{
     calc_result::CalcResult,
+    evaluation::not_in_time,
     expressions::{
         parser::{ArrayNode, Node},
         token::Error,
@@ -7,6 +8,9 @@ use crate::{
     },
     model::Model,
 };
+
+/// The elements multiplied between two looks at the clock.
+const STEP: usize = 4096;
 
 impl<'a> Model<'a> {
     // ── SUMPRODUCT ────────────────────────────────────────────────────────────
@@ -60,6 +64,11 @@ impl<'a> Model<'a> {
                         self.evaluate_range(left, right);
                         return mismatch();
                     }
+                    if let Err(refused) =
+                        self.keep_range(left, right, std::mem::size_of::<f64>(), cell)
+                    {
+                        return refused;
+                    }
                     numbers = Vec::with_capacity(rows * cols);
                     let mut first_error = None;
                     for row in left.row..=right.row {
@@ -71,6 +80,10 @@ impl<'a> Model<'a> {
                                 }
                             }
                         });
+                        if self.evaluation.ran_out {
+                            // The row may be cut short
+                            return not_in_time(cell);
+                        }
                     }
                     if let Some(e) = first_error {
                         return error(e);
@@ -101,10 +114,16 @@ impl<'a> Model<'a> {
         }
 
         let (rows, cols) = size.unwrap_or((0, 0));
+        let elements = rows * cols;
         let mut total = 0.0f64;
-        for index in 0..rows * cols {
-            let product = arrays.iter().map(|a| a[index]).product::<f64>();
-            total += product;
+        for start in (0..elements).step_by(STEP) {
+            if self.evaluation.out_of_time_for(STEP * arrays.len()) {
+                return not_in_time(cell);
+            }
+            for index in start..elements.min(start + STEP) {
+                let product = arrays.iter().map(|a| a[index]).product::<f64>();
+                total += product;
+            }
         }
 
         CalcResult::Number(total)

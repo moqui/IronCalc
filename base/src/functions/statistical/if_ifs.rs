@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use crate::constants::{LAST_COLUMN, LAST_ROW};
-use crate::evaluation::KeyBuild;
+use crate::evaluation::{not_in_time, KeyBuild};
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::math_and_trigonometry::array_size::NODE;
 use crate::functions::util::build_criteria;
 use crate::sheet_data::{Constant, Peek};
 use crate::{
@@ -394,8 +395,16 @@ impl<'a> Model<'a> {
                         "Ranges are in different sheets".to_string(),
                     );
                 }
+                // Each criterion, and the sum it comes to
+                let each = std::mem::size_of::<CalcResult>() + NODE;
+                if let Err(refused) = self.keep_range(left, right, each, cell) {
+                    return refused;
+                }
                 let mut grid = Vec::new();
                 for r in left.row..=right.row {
+                    if self.evaluation.ran_out {
+                        return not_in_time(cell);
+                    }
                     let mut row = Vec::new();
                     for c in left.column..=right.column {
                         row.push(self.evaluate_cell(CellReferenceIndex {

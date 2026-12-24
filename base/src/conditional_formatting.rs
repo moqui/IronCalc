@@ -856,11 +856,13 @@ impl<'a> Model<'a> {
                         return;
                     }
                     let ctx = CellReferenceIndex { sheet, row, column };
+                    let held = self.evaluation.held;
                     let matches = match self.evaluate_node_in_context(&node, ctx) {
                         CalcResult::Number(n) => n != 0.0,
                         CalcResult::Boolean(b) => b,
                         _ => false,
                     };
+                    self.evaluation.held = held;
                     if self.evaluation.ran_out {
                         // cut, whatever it made of the error of that
                         return;

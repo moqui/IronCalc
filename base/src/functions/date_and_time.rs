@@ -201,7 +201,7 @@ use crate::formatter::dates::ymd_to_serial;
 use crate::formatter::dates::DateError;
 use crate::formatter::dates::Ymd;
 use crate::formatter::dates::DATE_OUT_OF_RANGE_MESSAGE;
-use crate::functions::math_and_trigonometry::array_size::{check_size, size};
+use crate::functions::math_and_trigonometry::array_size::size;
 use crate::types::DateSystem;
 use crate::{
     calc_result::CalcResult,
@@ -919,7 +919,7 @@ impl<'a> Model<'a> {
                     .map(|(rows, columns)| size(*rows, *columns))
                     .max()
                     .unwrap_or(0);
-                if let Err(error) = check_size(max_rows, max_cols, from, cell) {
+                if let Err(error) = self.evaluation.check_size(max_rows, max_cols, from, cell) {
                     return error;
                 }
                 let mut output = Vec::with_capacity(max_rows);

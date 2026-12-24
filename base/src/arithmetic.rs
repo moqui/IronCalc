@@ -8,7 +8,7 @@ use crate::{
         types::CellReferenceIndex,
     },
     functions::{
-        math_and_trigonometry::array_size::{check_size, size_of, MAX_ARRAY_TEXT},
+        math_and_trigonometry::array_size::{size_of, MAX_ARRAY_TEXT},
         util::compare_values,
     },
     model::Model,
@@ -218,7 +218,7 @@ impl<'a> Model<'a> {
                 let n = n1.max(n2);
                 let m = m1.max(m2);
                 let from = size_of(&a1).max(size_of(&a2));
-                if let Err(error) = check_size(n, m, from, cell) {
+                if let Err(error) = self.evaluation.check_size(n, m, from, cell) {
                     return error;
                 }
                 let mut array = Vec::new();
@@ -321,7 +321,7 @@ impl<'a> Model<'a> {
                 let rows = n1.max(n2);
                 let cols = m1.max(m2);
                 let from = size_of(&a1).max(size_of(&a2));
-                if let Err(error) = check_size(rows, cols, from, cell) {
+                if let Err(error) = self.evaluation.check_size(rows, cols, from, cell) {
                     return error;
                 }
                 let mut array = Vec::with_capacity(rows);
@@ -443,7 +443,7 @@ impl<'a> Model<'a> {
                 let rows = n1.max(n2);
                 let cols = m1.max(m2);
                 let from = size_of(&la).max(size_of(&ra));
-                if let Err(error) = check_size(rows, cols, from, cell) {
+                if let Err(error) = self.evaluation.check_size(rows, cols, from, cell) {
                     return error;
                 }
                 let mut array = Vec::with_capacity(rows);
