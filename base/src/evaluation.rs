@@ -1610,20 +1610,23 @@ impl<'a> Model<'a> {
             self.evaluation.cells.remove(&key);
             return not_in_time(cell_reference);
         }
+        // An array formula with a declared area writes that area, whatever it
+        // comes to, and it counts before it is known whether there is time for
+        // it; what a dynamic one writes is counted where it is known
+        // (`spill_dynamic_array`)
+        let area = match cell.array {
+            Some((false, (width, height))) => width.max(0) as usize * height.max(0) as usize,
+            _ => 0,
+        };
+        if area > 0 && self.evaluation.in_pass {
+            self.evaluation.out_of_time_for_cells(area);
+        }
         // One that was running when the time was up did not finish, and one that came to a late formula's error (it
         // read one, or a formula that did) is late too: what it would come to is not known
         let late = !self.evaluation.circular.contains(&key)
             && (self.evaluation.ran_out || is_not_in_time(&result));
         let result = if late {
-            self.evaluation.late.insert(key);
-            // What it reads, all of it, whether it got to read it or not: a change of any reruns it
-            let node =
-                Arc::clone(&self.parsed_formulas[cell_reference.sheet as usize][cell.f as usize].0);
-            let mut reads = Vec::new();
-            self.static_reads(&node, cell_reference, &mut reads, 0);
-            for read in reads {
-                self.dependencies.record(key, read);
-            }
+            self.set_late(cell_reference, cell.f);
             not_in_time(cell_reference)
         } else {
             self.evaluation.late.remove(&key);
@@ -1635,21 +1638,25 @@ impl<'a> Model<'a> {
         } else {
             result
         };
-        // An array formula with a declared area writes that area, whatever it
-        // comes to; what a dynamic one writes is counted where it is known
-        // (`spill_dynamic_array`)
-        let area = match cell.array {
-            Some((false, (width, height))) => width.max(0) as usize * height.max(0) as usize,
-            _ => 0,
-        };
         let stored = if self.evaluation.restart.is_some() {
             // Abandoned pass: store nothing.
             Ok(())
-        } else if area == 0 || self.evaluation.spill(area) {
-            self.set_cells_with_result(cell_reference, cell, &result)
+        } else if area > 0 && late {
+            self.set_error_without_area(cell_reference, cell, Error::CALC, NOT_IN_TIME)
+        } else if area > 0 && !self.evaluation.spill(area) {
+            self.set_error_without_area(cell_reference, cell, Error::SPILL, NO_ROOM_TO_SPILL)
         } else {
-            self.set_no_room_for_area(cell_reference, cell)
+            self.set_cells_with_result(cell_reference, cell, &result)
         };
+        if matches!(cell.array, Some((true, _)))
+            && !late
+            && self.evaluation.ran_out
+            && self.evaluation.restart.is_none()
+            && is_not_in_time(&self.stored_value(cell_reference))
+        {
+            // There was time for the formula, not for writing its array
+            self.set_late(cell_reference, cell.f);
+        }
         self.evaluation.stack.pop();
         if let Err(message) = stored {
             // Not expected to happen; keep the cell from being evaluated again.
@@ -1664,6 +1671,21 @@ impl<'a> Model<'a> {
         // sees the same value it would read from the sheet later: the first
         // element of a spilled array, or the error the result was turned into.
         self.stored_value(cell_reference)
+    }
+
+    /// Puts a formula that there was no time for on record: it is late, and
+    /// runs again when anything it reads changes, whether it got to read it or
+    /// not.
+    fn set_late(&mut self, cell_reference: CellReferenceIndex, formula: i32) {
+        let key = key(cell_reference);
+        self.evaluation.late.insert(key);
+        let node =
+            Arc::clone(&self.parsed_formulas[cell_reference.sheet as usize][formula as usize].0);
+        let mut reads = Vec::new();
+        self.static_reads(&node, cell_reference, &mut reads, 0);
+        for read in reads {
+            self.dependencies.record(key, read);
+        }
     }
 
     /// Runs the parsed formula and turns a reference into a value or an array.

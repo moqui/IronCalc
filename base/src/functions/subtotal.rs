@@ -177,7 +177,6 @@ struct Collected {
 
 #[derive(PartialEq, Debug)]
 pub enum CellTableStatus {
-    Normal,
     Hidden,
     Filtered,
 }
@@ -203,23 +202,13 @@ impl<'a> Model<'a> {
         false
     }
 
+    /// What hides a cell, for one in a row that is hidden.
     fn cell_hidden_status(
         &self,
         sheet_index: u32,
         row: i32,
         column: i32,
     ) -> Result<CellTableStatus, String> {
-        let worksheet = self.workbook.worksheet(sheet_index)?;
-        let mut hidden = false;
-        for row_style in &worksheet.rows {
-            if row_style.r == row {
-                hidden = row_style.hidden;
-                break;
-            }
-        }
-        if !hidden {
-            return Ok(CellTableStatus::Normal);
-        }
         // The row is hidden, we need to know if a filter did it. The autofilter of the
         // sheet hides whole rows, so the column does not need to be in its range.
         if self.is_in_filtered_rows(sheet_index, row)?
@@ -367,20 +356,37 @@ impl<'a> Model<'a> {
             .map_err(|message| CalcResult::new_error(Error::ERROR, cell, message))?;
 
         let width = (column2 - column1 + 1).max(1) as usize;
+        let worksheet = self
+            .workbook
+            .worksheet(left.sheet)
+            .map_err(|message| CalcResult::new_error(Error::ERROR, cell, message))?;
+        if self.evaluation.out_of_time_for_cells(worksheet.rows.len()) {
+            return Err(not_in_time(cell));
+        }
+        let hidden: Vec<bool> = if worksheet.rows.is_empty() {
+            Vec::new()
+        } else {
+            worksheet
+                .rows_between(row1, row2)
+                .into_iter()
+                .map(|row| row.is_some_and(|row| row.hidden))
+                .collect()
+        };
         for row in row1..=row2 {
             if self.evaluation.out_of_time_for_row(row, width) {
                 return Err(not_in_time(cell));
             }
-            let skip_row = match self
-                .cell_hidden_status(left.sheet, row, column1)
-                .map_err(|message| CalcResult::new_error(Error::ERROR, cell, message))?
-            {
-                CellTableStatus::Normal => false,
-                CellTableStatus::Filtered => rules.skip_filtered,
-                CellTableStatus::Hidden => rules.skip_hidden,
-            };
-            if skip_row {
-                continue;
+            if hidden.get((row - row1) as usize) == Some(&true) {
+                let skip_row = match self
+                    .cell_hidden_status(left.sheet, row, column1)
+                    .map_err(|message| CalcResult::new_error(Error::ERROR, cell, message))?
+                {
+                    CellTableStatus::Filtered => rules.skip_filtered,
+                    CellTableStatus::Hidden => rules.skip_hidden,
+                };
+                if skip_row {
+                    continue;
+                }
             }
             for column in column1..=column2 {
                 if rules.skip_nested && self.cell_is_nested(left.sheet, row, column) {

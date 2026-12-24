@@ -394,3 +394,64 @@ fn cse_array_formula_preserves_background_color_in_row_direction() {
         "C1 background color should be preserved after CSE array formula"
     );
 }
+
+#[test]
+fn the_cells_an_array_makes_take_the_style_of_their_row_or_column() {
+    let mut model = new_empty_model();
+    let base = model.get_style_for_cell(0, 1, 1).unwrap();
+    let (mut bold, mut italic) = (base.clone(), base);
+    bold.font.b = true;
+    italic.font.i = true;
+    // Rows as they come, one with a height only
+    model.set_row_style(0, 6, &bold).unwrap();
+    model.set_row_height(0, 5, 40.0).unwrap();
+    model.set_row_style(0, 4, &bold).unwrap();
+    model.set_column_style(0, 4, &italic).unwrap();
+    model._set("C3", "=SEQUENCE(4,3)");
+    model.evaluate();
+    let shown: Vec<String> = (3..=6)
+        .map(|row| {
+            (3..=5)
+                .map(|column| {
+                    let font = model.get_style_for_cell(0, row, column).unwrap().font;
+                    match (font.b, font.i) {
+                        (true, _) => 'b',
+                        (_, true) => 'i',
+                        _ => '-',
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(model._get_text("E6"), "12");
+    assert_eq!(shown, ["-i-", "bbb", "-i-", "bbb"]);
+}
+
+#[test]
+fn a_merged_cell_blocks_an_array_only_where_it_would_be_written() {
+    let mut model = new_empty_model();
+    for (row, column, width, height) in [(1, 5, 1, 3), (10, 1, 2, 2), (20, 2, 2, 1)] {
+        let area = crate::expressions::types::Area {
+            sheet: 0,
+            row,
+            column,
+            width,
+            height,
+        };
+        model.merge_cells(&area).unwrap();
+    }
+    // Beside E1:E3, up to it and over it
+    model._set("C1", "=SEQUENCE(2,2)");
+    model._set("C5", "=SEQUENCE(1,5)");
+    model._set("C3", "=SEQUENCE(1,3)");
+    // From a merged cell: over its own cells, and away from them
+    model._set("A10", "=SEQUENCE(2)");
+    model._set("B20", "=SEQUENCE(3)");
+    model.evaluate();
+    assert_eq!(model._get_text("D2"), "4");
+    assert_eq!(model._get_text("G5"), "5");
+    assert_eq!(model._get_text("C3"), "#SPILL!");
+    assert_eq!(model._get_text("D3"), "");
+    assert_eq!(model._get_text("A10"), "#SPILL!");
+    assert_eq!(model._get_text("B22"), "3");
+}

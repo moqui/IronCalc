@@ -44,9 +44,10 @@ use crate::{
     utils as common,
 };
 
-use crate::evaluation::{CellKey, Evaluation, FormulaCell, Seen, NO_ROOM_TO_SPILL};
+use crate::evaluation::{not_in_time, CellKey, Evaluation, FormulaCell, Seen, NO_ROOM_TO_SPILL};
 pub(crate) use crate::names::ParsedDefinedName;
 pub use crate::names::{DefinedNameEntry, NamedFunctionCheck, NamedFunctionEntry};
+use crate::worksheet::AreaStyles;
 use crate::{cf_types::CfCellResult, tz::Tz};
 
 #[cfg(any(test, feature = "mock_time"))]
@@ -1450,6 +1451,7 @@ impl<'a> Model<'a> {
                 Some((false, (original_width, original_height))) => {
                     // CSE array formula: fill the declared range with the array values.
                     // Use relative indices for get_value_from_array (1-based).
+                    let mut styles = AreaStyles::new(row, column, original_width, original_height);
                     for r in row..row + original_height {
                         for c in column..column + original_width {
                             let rel_row = r - row + 1;
@@ -1476,10 +1478,9 @@ impl<'a> Model<'a> {
                                     Some(node) => array_node_to_spill_value(node),
                                     None => SpillValue::Error(Error::VALUE),
                                 };
-                                let existing_style =
-                                    self.workbook.worksheets[sheet as usize].get_style(r, c);
+                                let worksheet = &self.workbook.worksheets[sheet as usize];
                                 Cell::SpillCell {
-                                    s: existing_style,
+                                    s: styles.get(worksheet, r, c),
                                     a: (row, column),
                                     v: sv,
                                 }
@@ -1489,6 +1490,7 @@ impl<'a> Model<'a> {
                             self.workbook.worksheets[sheet as usize].update_cell(r, c, new_cell)?;
                         }
                     }
+                    self.count_looked_up(sheet, &styles);
                     // All cells (anchor + spills) have been written above.
                     return Ok(());
                 }
@@ -1600,12 +1602,13 @@ impl<'a> Model<'a> {
         if let Some((false, (width, height))) = original_range {
             let spill_value = formula_value_to_spill_value(&formula_value);
             let ws = &mut self.workbook.worksheets[sheet as usize];
+            let mut styles = AreaStyles::new(row, column, width, height);
             for r in row..row + height {
                 for c in column..column + width {
                     if r == row && c == column {
                         continue;
                     }
-                    let existing_style = ws.get_style(r, c);
+                    let existing_style = styles.get(ws, r, c);
                     ws.update_cell(
                         r,
                         c,
@@ -1617,6 +1620,7 @@ impl<'a> Model<'a> {
                     )?;
                 }
             }
+            self.count_looked_up(sheet, &styles);
         }
 
         // The formula cell is on the sheet already and only its value changes:
@@ -1680,25 +1684,28 @@ impl<'a> Model<'a> {
     }
 
     /// Stores the error of an array formula for whose declared area there is no
-    /// memory: in the formula cell and in the cells of the area that are on the
-    /// sheet already, so that none keeps an older value. No cell is made.
-    pub(crate) fn set_no_room_for_area(
+    /// memory, or no time: in the formula cell and in the cells of the area that
+    /// are on the sheet already, so that none keeps an older value. No cell is
+    /// made.
+    pub(crate) fn set_error_without_area(
         &mut self,
         anchor: CellReferenceIndex,
         cell: FormulaCell,
+        error: Error,
+        message: &str,
     ) -> Result<(), String> {
         let CellReferenceIndex { sheet, row, column } = anchor;
         let Some((_, area)) = cell.array else {
             return Ok(());
         };
         let (width, height) = area;
-        let error = CalcResult::new_error(Error::SPILL, anchor, NO_ROOM_TO_SPILL.to_string());
+        let result = CalcResult::new_error(error.clone(), anchor, message.to_string());
         // The formula cell alone
         let alone = FormulaCell {
             array: Some((false, (1, 1))),
             ..cell
         };
-        self.set_cells_with_result(anchor, alone, &error)?;
+        self.set_cells_with_result(anchor, alone, &result)?;
         let worksheet = self.workbook.worksheet_mut(sheet)?;
         if let Some(Cell::ArrayFormula { r, .. }) = worksheet.cell_mut(row, column) {
             *r = area;
@@ -1714,7 +1721,7 @@ impl<'a> Model<'a> {
                 .collect();
             for c in columns {
                 if let Some(Cell::SpillCell { v, .. }) = worksheet.cell_mut(r, c) {
-                    *v = SpillValue::Error(Error::SPILL);
+                    *v = SpillValue::Error(error.clone());
                 }
             }
         }
@@ -1759,32 +1766,38 @@ impl<'a> Model<'a> {
         // Excel, and the newcomer gets #SPILL! until it goes away. Such cells
         // are recorded as seen occupied, since removing them later in the pass
         // would change this outcome.
-        let mut blocked = false;
         let mut occupied_by_other_spills = Vec::new();
-        {
-            let worksheet = self.workbook.worksheet(sheet)?;
-            for r in row..row + height {
-                for c in column..column + width {
-                    if (r, c) == (row, column) {
-                        continue;
-                    }
-                    if worksheet.merged_cell_containing(r, c).is_some() {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        // A merged cell blocks when it holds any cell of the area but the
+        // anchor. They are gone through once, whatever the size of the area.
+        let mut blocked = (width > 1 || height > 1)
+            && worksheet.merged_cells.iter().any(|merged_cell| {
+                (width > 1 && merged_cell.intersects(row, column + 1, width - 1, height))
+                    || (height > 1 && merged_cell.intersects(row + 1, column, 1, height - 1))
+            });
+        self.evaluation
+            .out_of_time_for_cells(worksheet.merged_cells.len());
+        for r in row..row + height {
+            // When the time is up now, nothing of the array is written
+            if self.evaluation.out_of_time_for_row(r, width as usize) && self.evaluation.in_pass {
+                return Ok(Some(not_in_time(anchor)));
+            }
+            for c in column..column + width {
+                if (r, c) == (row, column) {
+                    continue;
+                }
+                match worksheet.cell(r, c).as_deref() {
+                    None | Some(Cell::EmptyCell { .. }) => {}
+                    Some(Cell::SpillCell { a, .. }) if *a == (row, column) => {}
+                    Some(Cell::SpillCell { .. }) => {
                         blocked = true;
-                        continue;
+                        occupied_by_other_spills.push(CellReferenceIndex {
+                            sheet,
+                            row: r,
+                            column: c,
+                        });
                     }
-                    match worksheet.cell(r, c).as_deref() {
-                        None | Some(Cell::EmptyCell { .. }) => {}
-                        Some(Cell::SpillCell { a, .. }) if *a == (row, column) => {}
-                        Some(Cell::SpillCell { .. }) => {
-                            blocked = true;
-                            occupied_by_other_spills.push(CellReferenceIndex {
-                                sheet,
-                                row: r,
-                                column: c,
-                            });
-                        }
-                        Some(_) => blocked = true,
-                    }
+                    Some(_) => blocked = true,
                 }
             }
         }
@@ -1808,6 +1821,7 @@ impl<'a> Model<'a> {
         }
 
         let worksheet = self.workbook.worksheet_mut(sheet)?;
+        let mut styles = AreaStyles::new(row, column, width, height);
         for r in row..row + height {
             for c in column..column + width {
                 let value = array[(r - row) as usize][(c - column) as usize].clone();
@@ -1822,7 +1836,7 @@ impl<'a> Model<'a> {
                 } else {
                     Cell::SpillCell {
                         a: (row, column),
-                        s: worksheet.get_style(r, c),
+                        s: styles.get(worksheet, r, c),
                         v: array_node_to_spill_value(value),
                     }
                 };
@@ -1833,7 +1847,17 @@ impl<'a> Model<'a> {
         for (_, r, c) in clears {
             worksheet.cell_clear_contents(r, c)?;
         }
+        self.count_looked_up(sheet, &styles);
         Ok(None)
+    }
+
+    /// Counts what it took to look up the styles of the cells that were made
+    /// for an array.
+    fn count_looked_up(&mut self, sheet: u32, styles: &AreaStyles) {
+        if styles.are_looked_up() {
+            let rows = self.workbook.worksheets[sheet as usize].rows.len();
+            self.evaluation.out_of_time_for_cells(rows);
+        }
     }
 
     /// Removes the spill cells the dynamic anchor at `anchor` still has from a

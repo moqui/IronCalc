@@ -22,6 +22,55 @@ pub enum NavigationDirection {
     Down,
 }
 
+/// The styles of the cells of an area, for an array that is written to it: a
+/// cell that is there keeps its own, and one that is made gets the one of its
+/// row or column. Those are looked up once for the whole area, when the first
+/// cell is made.
+pub(crate) struct AreaStyles {
+    row: i32,
+    column: i32,
+    width: i32,
+    height: i32,
+    /// Of each row that has one, and of each column.
+    made: Option<(Vec<Option<i32>>, Vec<i32>)>,
+}
+
+impl AreaStyles {
+    pub(crate) fn new(row: i32, column: i32, width: i32, height: i32) -> Self {
+        AreaStyles {
+            row,
+            column,
+            width,
+            height,
+            made: None,
+        }
+    }
+
+    /// Whether a cell was made, and the rows of the sheet gone through for it.
+    pub(crate) fn are_looked_up(&self) -> bool {
+        self.made.is_some()
+    }
+
+    /// The style of a cell of the area.
+    pub(crate) fn get(&mut self, worksheet: &Worksheet, row: i32, column: i32) -> i32 {
+        if let Some(cell) = worksheet.cell(row, column) {
+            return cell.get_style();
+        }
+        let (rows, columns) = self.made.get_or_insert_with(|| {
+            let rows = worksheet
+                .rows_between(self.row, self.row + self.height - 1)
+                .into_iter()
+                .map(|row| row.filter(|row| row.custom_format).map(|row| row.s))
+                .collect();
+            let columns = (self.column..self.column + self.width)
+                .map(|column| worksheet.get_column_style_index(column))
+                .collect();
+            (rows, columns)
+        });
+        rows[(row - self.row) as usize].unwrap_or(columns[(column - self.column) as usize])
+    }
+}
+
 impl Worksheet {
     pub fn get_name(&self) -> String {
         self.name.clone()
@@ -72,15 +121,38 @@ impl Worksheet {
                 break;
             }
         }
-        let cols = &self.cols;
-        for column in cols.iter() {
-            let min = column.min;
-            let max = column.max;
-            if column_index >= min && column_index <= max {
-                return column.style.unwrap_or(0);
+        self.get_column_style_index(column_index)
+    }
+
+    /// The style that a column gives to its cells.
+    fn get_column_style_index(&self, column_index: i32) -> i32 {
+        self.cols
+            .iter()
+            .find(|column| column_index >= column.min && column_index <= column.max)
+            .and_then(|column| column.style)
+            .unwrap_or(0)
+    }
+
+    /// What the sheet has on record (a height, a style, whether it is hidden)
+    /// of each row from `first` to `last`. The record is gone through once, and
+    /// only until all of them are found.
+    pub(crate) fn rows_between(&self, first: i32, last: i32) -> Vec<Option<&Row>> {
+        let mut missing = (last - first + 1).max(0) as usize;
+        let mut found = vec![None; missing];
+        for row in &self.rows {
+            if missing == 0 {
+                break;
+            }
+            if row.r < first || row.r > last {
+                continue;
+            }
+            let slot = &mut found[(row.r - first) as usize];
+            if slot.is_none() {
+                *slot = Some(row);
+                missing -= 1;
             }
         }
-        0
+        found
     }
 
     pub fn get_style(&self, row: i32, column: i32) -> i32 {

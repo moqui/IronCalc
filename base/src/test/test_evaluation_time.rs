@@ -430,3 +430,25 @@ fn with_a_limit_that_is_not_reached_nothing_changes() {
     assert_eq!(model._get_text("B3"), "6");
     assert!(model.late_cells().is_empty());
 }
+
+#[test]
+fn an_array_that_was_late_is_written_once_there_is_time() {
+    let mut model = model();
+    model
+        .set_user_array_formula(0, 1, 7, 2, 3, "=B2+1")
+        .unwrap();
+    model._set("J1", "=E1:E3000*2");
+    model.set_evaluation_time_limit(Some(Duration::ZERO));
+    model.evaluate();
+    for cell in ["G1", "H3", "J1"] {
+        assert_eq!(model._get_text(cell), "#CALC!", "{cell}");
+    }
+    assert_eq!(model._get_text("J2"), "");
+    model.set_evaluation_time_limit(Some(Duration::from_secs(60)));
+    model.evaluate();
+    for cell in ["G1", "H1", "H3"] {
+        assert_eq!(model._get_text(cell), "100001", "{cell}");
+    }
+    assert_eq!(model._get_text("J3000"), "2");
+    assert!(late(&model).is_empty());
+}

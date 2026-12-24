@@ -96,3 +96,22 @@ fn names_and_references_are_not_nested() {
     assert_eq!(model._get_text("B1"), "9");
     assert_eq!(model._get_text("B2"), "9");
 }
+
+#[test]
+fn rows_hidden_in_any_order_are_left_out() {
+    let mut model = new_empty_model();
+    for row in 1..=8 {
+        model._set(&format!("A{row}"), &(1 << (row - 1)).to_string());
+    }
+    for row in [7, 2, 5] {
+        model.set_row_hidden(0, row, true).unwrap();
+    }
+    model.set_row_height(0, 3, 40.0).unwrap();
+    model._set("B1", "=SUBTOTAL(109,A1:A8)");
+    model._set("B4", "=SUBTOTAL(109,A4:A6)");
+    model._set("B8", "=SUBTOTAL(9,A1:A8)");
+    model.evaluate();
+    assert_eq!(model._get_text("B1"), "173");
+    assert_eq!(model._get_text("B4"), "40");
+    assert_eq!(model._get_text("B8"), "255");
+}

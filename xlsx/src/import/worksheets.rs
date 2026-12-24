@@ -759,16 +759,10 @@ impl Totals {
         Ok(())
     }
 
-    /// Counts a link that is copied to so many cells. False, and nothing is
-    /// counted, if there is no room for them.
-    fn add_link(&mut self, link: &Link, cells: usize) -> bool {
-        let (text, tooltip) = match link {
-            Link::External { target, tooltip } => (target, tooltip),
-            Link::Internal { location, tooltip } => (location, tooltip),
-        };
-        let one = std::mem::size_of::<((i32, i32), Link)>()
-            + text.len()
-            + tooltip.as_ref().map_or(0, String::len);
+    /// Counts a link with a text of so many bytes that is copied to so many
+    /// cells. False, and nothing is counted, if there is no room for them.
+    fn add_link(&mut self, text: usize, cells: usize) -> bool {
+        let one = std::mem::size_of::<((i32, i32), Link)>() + text;
         let all = self.link_bytes.saturating_add(one.saturating_mul(cells));
         if all > MAX_LINK_BYTES {
             return false;
@@ -805,47 +799,58 @@ fn load_hyperlinks(
         // Although it is normally a single cell, the ref can be a range like "B2:C3"
         let (row_start, column_start, row_end, column_end) =
             parse_range(cell_ref).map_err(XlsxError::Xml)?;
-        let tooltip = node.attribute("tooltip").map(str::to_string);
+        let tooltip = node.attribute("tooltip");
+        let location = node.attribute("location");
         let rel_id = node.attribute_ns(
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
             "id",
         );
-        let link = match rel_id {
-            Some(rel_id) => {
-                let target = match hyperlink_rels.get(rel_id) {
-                    Some(target) => target.clone(),
-                    // dangling relationship id, skip the hyperlink
-                    None => continue,
-                };
-                // An external link may also point to a location inside the target
-                // document. We keep it as a fragment of the target.
-                let target = match node.attribute("location") {
-                    Some(location) => format!("{target}#{location}"),
-                    None => target,
-                };
-                Link::External { target, tooltip }
-            }
-            None => {
-                let location = match node.attribute("location") {
-                    Some(location) if !location.is_empty() => location.to_string(),
-                    // a hyperlink with neither r:id nor location is malformed, skip it
-                    _ => continue,
-                };
-                Link::Internal { location, tooltip }
-            }
+        let target = match rel_id {
+            Some(rel_id) => match hyperlink_rels.get(rel_id) {
+                Some(target) => Some(target.as_str()),
+                // dangling relationship id, skip the hyperlink
+                None => continue,
+            },
+            // a hyperlink with neither r:id nor location is malformed, skip it
+            None if location.is_none_or(str::is_empty) => continue,
+            None => None,
         };
         // The range is expanded to one link per cell. A corrupt or malicious file
         // could use an enormous range (up to the whole sheet); in that case only
         // the top-left cell gets the link instead of exhausting memory. The
         // same goes for a range that the links of the workbook have no room
         // left for, and a link that not even one cell has room for is skipped.
+        // Nothing is copied before that is known.
+        let text = [target, location, tooltip]
+            .iter()
+            .flatten()
+            .map(|text| text.len())
+            .sum();
         let cell_count = (row_end - row_start + 1) as i64 * (column_end - column_start + 1) as i64;
-        if cell_count > MAX_HYPERLINK_RANGE_CELLS
-            || !totals.add_link(&link, cell_count.max(0) as usize)
-        {
-            if totals.add_link(&link, 1) {
-                links.insert((row_start, column_start), link);
-            }
+        let every_cell = cell_count <= MAX_HYPERLINK_RANGE_CELLS
+            && totals.add_link(text, cell_count.max(0) as usize);
+        if !every_cell && !totals.add_link(text, 1) {
+            continue;
+        }
+        let tooltip = tooltip.map(str::to_string);
+        let link = match (target, location) {
+            // An external link may also point to a location inside the target
+            // document. We keep it as a fragment of the target.
+            (Some(target), Some(location)) => Link::External {
+                target: format!("{target}#{location}"),
+                tooltip,
+            },
+            (Some(target), None) => Link::External {
+                target: target.to_string(),
+                tooltip,
+            },
+            (None, location) => Link::Internal {
+                location: location.unwrap_or_default().to_string(),
+                tooltip,
+            },
+        };
+        if !every_cell {
+            links.insert((row_start, column_start), link);
             continue;
         }
         for row in row_start..=row_end {
