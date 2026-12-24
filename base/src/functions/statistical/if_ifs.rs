@@ -39,6 +39,17 @@ fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> Calc
     }
 }
 
+/// The rows of a range that are read between two looks at the clock: one of a
+/// wide range, 64 of a narrow one. A row of one column is read so fast that
+/// anything asked at each shows in the time of a count.
+fn rows_at_a_time(width: usize) -> i32 {
+    if width >= 64 {
+        1
+    } else {
+        64
+    }
+}
+
 impl<'a> Model<'a> {
     /// Whether what the cell at `position` holds meets the criterion. A
     /// constant is read straight from the sheet, which is all `evaluate_cell`
@@ -184,28 +195,14 @@ impl<'a> Model<'a> {
             }
         }
 
-        for row in left_row..right_row + 1 {
-            if open_row && row > max_row {
-                // If the row is larger than the max row in the sheet then all cells are empty.
-                // We compute it only once
-                let mut is_true = true;
-                for fn_criterion in fn_criteria.iter() {
-                    if !fn_criterion(&CalcResult::EmptyCell) {
-                        is_true = false;
-                        break;
-                    }
-                }
-                if is_true {
-                    total += ((LAST_ROW - max_row) * (right_column - left_column + 1)) as f64;
-                }
-                break;
-            }
-            if self.evaluation.out_of_time_for_row(row, width) {
+        let rows = rows_at_a_time(width);
+        'rows: for first in (left_row..right_row + 1).step_by(rows as usize) {
+            if self.evaluation.out_of_time_for_cells(rows as usize * width) {
                 return not_in_time(cell);
             }
-            for column in left_column..right_column + 1 {
-                if open_column && column > max_column {
-                    // If the column is larger than the max column in the sheet then all cells are empty.
+            for row in first..(first + rows).min(right_row + 1) {
+                if open_row && row > max_row {
+                    // If the row is larger than the max row in the sheet then all cells are empty.
                     // We compute it only once
                     let mut is_true = true;
                     for fn_criterion in fn_criteria.iter() {
@@ -215,27 +212,48 @@ impl<'a> Model<'a> {
                         }
                     }
                     if is_true {
-                        total += (LAST_COLUMN - max_column) as f64;
+                        total += ((LAST_ROW - max_row) * (right_column - left_column + 1)) as f64;
                     }
-                    break;
+                    break 'rows;
                 }
-                let mut is_true = true;
-                for case_index in 0..case_count {
-                    // We check if value in range n meets criterion n
-                    let range = &ranges[case_index];
-                    let position = CellReferenceIndex {
-                        sheet: range.left.sheet,
-                        row: range.left.row + row - first_range.left.row,
-                        column: range.left.column + column - first_range.left.column,
-                    };
-                    let fn_criterion = &fn_criteria[case_index];
-                    if !self.cell_meets_criterion(position, fn_criterion, &mut texts[case_index]) {
-                        is_true = false;
+                for column in left_column..right_column + 1 {
+                    if open_column && column > max_column {
+                        // If the column is larger than the max column in the sheet then all cells are empty.
+                        // We compute it only once
+                        let mut is_true = true;
+                        for fn_criterion in fn_criteria.iter() {
+                            if !fn_criterion(&CalcResult::EmptyCell) {
+                                is_true = false;
+                                break;
+                            }
+                        }
+                        if is_true {
+                            total += (LAST_COLUMN - max_column) as f64;
+                        }
                         break;
                     }
-                }
-                if is_true {
-                    total += 1.0;
+                    let mut is_true = true;
+                    for case_index in 0..case_count {
+                        // We check if value in range n meets criterion n
+                        let range = &ranges[case_index];
+                        let position = CellReferenceIndex {
+                            sheet: range.left.sheet,
+                            row: range.left.row + row - first_range.left.row,
+                            column: range.left.column + column - first_range.left.column,
+                        };
+                        let fn_criterion = &fn_criteria[case_index];
+                        if !self.cell_meets_criterion(
+                            position,
+                            fn_criterion,
+                            &mut texts[case_index],
+                        ) {
+                            is_true = false;
+                            break;
+                        }
+                    }
+                    if is_true {
+                        total += 1.0;
+                    }
                 }
             }
         }
@@ -317,36 +335,39 @@ impl<'a> Model<'a> {
 
         let mut texts = vec![TextVerdicts::default(); fn_criteria.len()];
         let width = (right_column - left_column + 1).max(1) as usize * (ranges.len() + 1);
-        for row in left_row..right_row + 1 {
-            if self.evaluation.out_of_time_for_row(row, width) {
+        let rows = rows_at_a_time(width);
+        for first in (left_row..right_row + 1).step_by(rows as usize) {
+            if self.evaluation.out_of_time_for_cells(rows as usize * width) {
                 return Err(not_in_time(cell));
             }
-            for column in left_column..right_column + 1 {
-                let mut is_true = true;
-                for ((range, fn_criterion), texts) in
-                    ranges.iter().zip(fn_criteria.iter()).zip(texts.iter_mut())
-                {
-                    // We check if value in range n meets criterion n
-                    let position = CellReferenceIndex {
-                        sheet: range.left.sheet,
-                        row: range.left.row + row - sum_range.left.row,
-                        column: range.left.column + column - sum_range.left.column,
-                    };
-                    if !self.cell_meets_criterion(position, fn_criterion, texts) {
-                        is_true = false;
-                        break;
+            for row in first..(first + rows).min(right_row + 1) {
+                for column in left_column..right_column + 1 {
+                    let mut is_true = true;
+                    for ((range, fn_criterion), texts) in
+                        ranges.iter().zip(fn_criteria.iter()).zip(texts.iter_mut())
+                    {
+                        // We check if value in range n meets criterion n
+                        let position = CellReferenceIndex {
+                            sheet: range.left.sheet,
+                            row: range.left.row + row - sum_range.left.row,
+                            column: range.left.column + column - sum_range.left.column,
+                        };
+                        if !self.cell_meets_criterion(position, fn_criterion, texts) {
+                            is_true = false;
+                            break;
+                        }
                     }
-                }
-                if is_true {
-                    let v = self.evaluate_cell(CellReferenceIndex {
-                        sheet: sum_range.left.sheet,
-                        row,
-                        column,
-                    });
-                    match v {
-                        CalcResult::Number(n) => apply(n),
-                        CalcResult::Error { .. } => return Err(v),
-                        _ => {}
+                    if is_true {
+                        let v = self.evaluate_cell(CellReferenceIndex {
+                            sheet: sum_range.left.sheet,
+                            row,
+                            column,
+                        });
+                        match v {
+                            CalcResult::Number(n) => apply(n),
+                            CalcResult::Error { .. } => return Err(v),
+                            _ => {}
+                        }
                     }
                 }
             }
