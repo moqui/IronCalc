@@ -649,6 +649,19 @@ impl Evaluation {
         self.out_of_time()
     }
 
+    /// `out_of_time` for a row of a range that is read row by row: a wide row
+    /// counts for its cells, and of narrow ones every 64th for all 64.
+    #[inline]
+    pub(crate) fn out_of_time_for_row(&mut self, row: i32, width: usize) -> bool {
+        if width >= 64 {
+            self.out_of_time_for_cells(width)
+        } else if row & 63 == 0 {
+            self.out_of_time_for_cells(64 * width)
+        } else {
+            self.ran_out
+        }
+    }
+
     /// See `Model::record_seen`. Here so that a read can be put on record
     /// while the sheet it was made in is still borrowed.
     pub(crate) fn record_seen(&mut self, position: CellReferenceIndex, seen: Seen) {
@@ -714,7 +727,7 @@ impl<'a> Model<'a> {
 
     fn end(&mut self) {
         self.evaluation.running = false;
-        self.evaluation.deadline = None;
+        self.evaluation.stop_the_clock();
     }
 
     fn evaluate_everything(&mut self) {
@@ -1357,8 +1370,14 @@ impl<'a> Model<'a> {
         if self.evaluation.restart.is_some() || self.evaluation.unwinding {
             // The pass is being abandoned, or the recursion is unwinding;
             // nothing computed now is kept. This comes before anything is put
-            // on record: a read that was not made is nobody's dependency.
-            return CalcResult::EmptyCell;
+            // on record: a read that was not made is nobody's dependency. The
+            // function that reads goes on, over a long range for a while, so
+            // the clock is looked at here as for any other cell.
+            return if self.evaluation.out_of_time() {
+                not_in_time(cell_reference)
+            } else {
+                CalcResult::EmptyCell
+            };
         }
         // The cell is looked at, not cloned: what is needed of it is copied
         // out, and the sheet is free again before anything else is evaluated.
@@ -1470,6 +1489,9 @@ impl<'a> Model<'a> {
                 return circular_reference(cell_reference);
             }
             Some(CellState::Evaluated) => {
+                // Read as a constant is, and counted as one: the formula that
+                // reads it is late when the time is up
+                self.evaluation.out_of_time();
                 // A late formula's error, kept from an evaluation that ran out of time: whatever reads it is late,
                 // not what IFERROR or COUNT would make of the error
                 if self.evaluation.depth > 0 && self.evaluation.late.contains(&key) {

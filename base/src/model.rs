@@ -2213,14 +2213,9 @@ impl<'a> Model<'a> {
         last_column: i32,
         visit: &mut impl FnMut(RangeValue<'_>) -> bool,
     ) -> bool {
-        // A long range is put down when the time is up: a wide row counts for
-        // its cells, and of narrow ones every 64th for all 64
+        // A long range is put down when the time is up
         let width = (last_column - first_column + 1).max(1) as usize;
-        if width >= 64 {
-            if self.evaluation.out_of_time_for_cells(width) {
-                return false;
-            }
-        } else if row & 63 == 0 && self.evaluation.out_of_time_for_cells(64 * width) {
+        if self.evaluation.out_of_time_for_row(row, width) {
             return false;
         }
         if self.evaluation.restart.is_none() && !self.evaluation.unwinding {

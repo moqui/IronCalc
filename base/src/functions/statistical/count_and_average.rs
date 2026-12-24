@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+use crate::evaluation::not_in_time;
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
 use crate::model::RangeValue;
@@ -415,7 +416,11 @@ impl<'a> Model<'a> {
                         Ok(corner) => corner,
                         Err(message) => return CalcResult::new_error(Error::ERROR, cell, message),
                     };
+                    let width = (last_column - left.column + 1).max(1) as usize;
                     for row in left.row..=last_row {
+                        if self.evaluation.out_of_time_for_row(row, width) {
+                            return not_in_time(cell);
+                        }
                         for column in left.column..=last_column {
                             match self.evaluate_cell(CellReferenceIndex {
                                 sheet: left.sheet,
@@ -481,7 +486,11 @@ impl<'a> Model<'a> {
                         |rows: i32, columns: i32| rows.max(0) as f64 * columns.max(0) as f64;
                     result += cells(right.row - left.row + 1, right.column - left.column + 1)
                         - cells(last_row - left.row + 1, last_column - left.column + 1);
+                    let width = (last_column - left.column + 1).max(1) as usize;
                     for row in left.row..=last_row {
+                        if self.evaluation.out_of_time_for_row(row, width) {
+                            return not_in_time(cell);
+                        }
                         for column in left.column..=last_column {
                             match self.evaluate_cell(CellReferenceIndex {
                                 sheet: left.sheet,

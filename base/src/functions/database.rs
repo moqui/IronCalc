@@ -602,6 +602,7 @@ impl<'a> Model<'a> {
 
     /// Check whether a database row matches the criteria range.
     /// Criteria logic: OR across criteria rows; AND across columns within a row.
+    /// No row does once the time is up: the formula is late, whatever it counts.
     fn db_row_matches_criteria(
         &mut self,
         db_left: CellReferenceIndex,
@@ -610,6 +611,9 @@ impl<'a> Model<'a> {
         criteria: (CellReferenceIndex, CellReferenceIndex),
     ) -> bool {
         let (c_left, c_right) = criteria;
+        if self.evaluation.ran_out {
+            return false;
+        }
 
         // Read criteria headers (first row of criteria range)
         // Map header name (lowercased) -> db column (if exists)
@@ -687,6 +691,9 @@ impl<'a> Model<'a> {
 
         // Evaluate each criteria row (OR)
         for r in (c_left.row + 1)..=c_right.row {
+            if self.evaluation.ran_out {
+                return false;
+            }
             // AND across columns for this criteria row
             let mut and_ok = true;
 

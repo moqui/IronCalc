@@ -351,6 +351,76 @@ fn matrices_done_in_time_have_the_same_values_as_with_no_limit() {
     assert!(values(Some(Duration::from_secs(60))) == expected);
 }
 
+/// The functions that count or add up what a criterion picks, over a chain of
+/// formulas that is deeper than the recursion goes, and constants beside it.
+#[test]
+fn counts_over_a_range_have_the_same_values_with_a_limit_and_are_late_past_it() {
+    let formulas = [
+        ("=COUNTIF(A1:B300,\">100\")", "200"),
+        ("=COUNTIFS(A1:A300,\">100\",B1:B300,2)", "200"),
+        ("=SUMIFS(B1:B300,A1:A300,\">100\")", "400"),
+        ("=AVERAGEIF(A1:A300,\"<=3\")", "2"),
+        ("=SUBTOTAL(9,A1:B300)", "45750"),
+        ("=AGGREGATE(9,6,A1:B300)", "45750"),
+        ("=COUNTA(A1:C300)", "600"),
+        ("=COUNTBLANK(A1:C300)", "300"),
+        ("=DCOUNT(E1:F4,\"n\",H1:H2)", "2"),
+    ];
+    let evaluated = |limit: Option<Duration>| {
+        let mut model = new_empty_model();
+        // read from the top, a chain is come to at its deep end first
+        for row in 1..=299 {
+            model._set(&format!("A{row}"), &format!("=A{}-1", row + 1));
+        }
+        model._set("A300", "300");
+        for row in 1..=300 {
+            model._set(&format!("B{row}"), "2");
+        }
+        for (cell, value) in [
+            ("E1", "k"),
+            ("F1", "n"),
+            ("E2", "a"),
+            ("F2", "1"),
+            ("E3", "b"),
+            ("F3", "2"),
+            ("E4", "a"),
+            ("F4", "3"),
+            ("H1", "k"),
+            ("H2", "a"),
+        ] {
+            model._set(cell, value);
+        }
+        model.add_sheet("Results").unwrap();
+        for (index, (formula, _)) in formulas.iter().enumerate() {
+            let formula = formula
+                .replace("A1:", "Sheet1!A1:")
+                .replace("(B1:", "(Sheet1!B1:")
+                .replace(",B1:", ",Sheet1!B1:")
+                .replace("E1:", "Sheet1!E1:")
+                .replace("H1:", "Sheet1!H1:");
+            model
+                .set_user_input(1, index as i32 + 1, 1, formula)
+                .unwrap();
+        }
+        model.set_evaluation_time_limit(limit);
+        model.evaluate();
+        model
+    };
+    for limit in [None, Some(Duration::from_secs(60))] {
+        let model = evaluated(limit);
+        for (index, (formula, expected)) in formulas.iter().enumerate() {
+            let value = model._get_text_at(1, index as i32 + 1, 1);
+            assert_eq!(value, *expected, "{formula}");
+        }
+        assert!(model.late_cells().is_empty());
+    }
+    let model = evaluated(Some(Duration::ZERO));
+    for (index, (formula, _)) in formulas.iter().enumerate() {
+        let value = model._get_text_at(1, index as i32 + 1, 1);
+        assert_eq!(value, "#CALC!", "{formula}");
+    }
+}
+
 #[test]
 fn with_a_limit_that_is_not_reached_nothing_changes() {
     let mut model = model();

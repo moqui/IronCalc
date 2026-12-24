@@ -155,6 +155,13 @@ impl<'a> Model<'a> {
 
         let open_row = left_row == 1 && right_row == LAST_ROW;
         let open_column = left_column == 1 && right_column == LAST_COLUMN;
+        // The cells of a row that are looked at, at the most
+        let last_read = if open_column {
+            right_column.min(max_column)
+        } else {
+            right_column
+        };
+        let width = (last_read - left_column + 1).max(1) as usize * case_count;
 
         // The cells beyond the used area are taken as empty without being
         // read; every range depends on them, so they go on record first.
@@ -192,6 +199,9 @@ impl<'a> Model<'a> {
                     total += ((LAST_ROW - max_row) * (right_column - left_column + 1)) as f64;
                 }
                 break;
+            }
+            if self.evaluation.out_of_time_for_row(row, width) {
+                return not_in_time(cell);
             }
             for column in left_column..right_column + 1 {
                 if open_column && column > max_column {
@@ -306,7 +316,11 @@ impl<'a> Model<'a> {
         }
 
         let mut texts = vec![TextVerdicts::default(); fn_criteria.len()];
+        let width = (right_column - left_column + 1).max(1) as usize * (ranges.len() + 1);
         for row in left_row..right_row + 1 {
+            if self.evaluation.out_of_time_for_row(row, width) {
+                return Err(not_in_time(cell));
+            }
             for column in left_column..right_column + 1 {
                 let mut is_true = true;
                 for ((range, fn_criterion), texts) in

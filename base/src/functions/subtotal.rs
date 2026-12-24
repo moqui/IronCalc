@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 
 use crate::{
     calc_result::CalcResult,
+    evaluation::not_in_time,
     expressions::{
         parser::{parse_range, ArrayNode, Node},
         token::Error,
@@ -365,7 +366,11 @@ impl<'a> Model<'a> {
             .clip_to_used_area(left.sheet, row1, column1, right.row, right.column)
             .map_err(|message| CalcResult::new_error(Error::ERROR, cell, message))?;
 
+        let width = (column2 - column1 + 1).max(1) as usize;
         for row in row1..=row2 {
+            if self.evaluation.out_of_time_for_row(row, width) {
+                return Err(not_in_time(cell));
+            }
             let skip_row = match self
                 .cell_hidden_status(left.sheet, row, column1)
                 .map_err(|message| CalcResult::new_error(Error::ERROR, cell, message))?
