@@ -5,14 +5,14 @@
 //! groups, chart sheets, is left out and said so in the notes the import
 //! returns.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 
 use ironcalc_base::drawings::{
     Anchor, CellPoint, Chart, ChartAxis, ChartGrouping, ChartKind, ChartSeries, Drawing,
     DrawingKind, LegendPosition, Media, SeriesName, SheetArea,
 };
-use ironcalc_base::expressions::utils::column_to_number;
+use ironcalc_base::expressions::utils::{column_to_number, is_valid_column_number, is_valid_row};
 use ironcalc_base::types::Worksheet;
 
 use super::worksheets::Relationship;
@@ -26,6 +26,50 @@ type SheetIds = Vec<(String, u32)>;
 
 /// What the import of the drawings left out, for the notes.
 pub(crate) type Notes = Vec<String>;
+
+/// The most drawings of a workbook, over all its sheets; the ones after them
+/// are left out.
+const MAX_DRAWINGS: usize = 10_000;
+
+/// What the charts of a workbook may take of memory, in bytes, about: the
+/// drawings that show one chart part each have a chart of their own.
+const MAX_CHARTS_SIZE: usize = 32 * 1024 * 1024;
+
+/// What the drawings read so far share: each image and chart part is read
+/// once, however many drawings show it, and each drawing part belongs to one
+/// sheet, the first that names it.
+#[derive(Default)]
+struct Shared {
+    media: Vec<Media>,
+    media_by_path: HashMap<String, u32>,
+    /// None for one that was left out.
+    charts: HashMap<String, Option<Chart>>,
+    charts_size: usize,
+    drawing_parts: HashSet<String>,
+    drawings: usize,
+}
+
+/// What a chart takes of memory, about.
+fn size_of_chart(chart: &Chart) -> usize {
+    let text = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+    let axis = |axis: &ChartAxis| text(&axis.title) + text(&axis.number_format);
+    let series: usize = chart
+        .series
+        .iter()
+        .map(|series| {
+            let name = match &series.name {
+                Some(SeriesName::Text(name)) => name.len(),
+                _ => 0,
+            };
+            std::mem::size_of::<ChartSeries>() + name + text(&series.color)
+        })
+        .sum();
+    std::mem::size_of::<Chart>()
+        + text(&chart.title)
+        + axis(&chart.category_axis)
+        + axis(&chart.value_axis)
+        + series
+}
 
 fn read_part<R: Read + std::io::Seek>(
     archive: &mut zip::read::ZipArchive<R>,
@@ -110,10 +154,13 @@ fn rich_text(node: &XmlNode) -> String {
 
 fn marker(node: &XmlNode) -> Option<CellPoint> {
     let number = |name: &str| child_text(node, name)?.trim().parse::<i64>().ok();
+    // Counted from 0 in the file. One past the end of a sheet is at its end
+    let index =
+        |name: &str, last: i32| Some(number(name)?.clamp(0, i64::from(last) - 1) as i32 + 1);
     Some(CellPoint {
-        column: number("col")? as i32 + 1,
+        column: index("col", 16_384)?,
         column_offset: number("colOff").unwrap_or(0),
-        row: number("row")? as i32 + 1,
+        row: index("row", 1_048_576)?,
         row_offset: number("rowOff").unwrap_or(0),
     })
 }
@@ -133,7 +180,7 @@ fn area(formula: &str, sheets: &SheetIds) -> Option<SheetArea> {
         let split = text.find(|c: char| c.is_ascii_digit())?;
         let column = column_to_number(&text[..split]).ok()?;
         let row = text[split..].parse::<i32>().ok()?;
-        Some((row, column))
+        (is_valid_column_number(column) && is_valid_row(row)).then_some((row, column))
     };
     let (first, last) = match range.split_once(':') {
         Some((a, b)) => (corner(a)?, corner(b)?),
@@ -294,14 +341,12 @@ fn chart(doc: &XmlNode, sheets: &SheetIds, name: &str, notes: &mut Notes) -> Opt
 }
 
 /// The drawings of one drawing part.
-#[allow(clippy::too_many_arguments)]
 fn load_drawing_part<R: Read + std::io::Seek>(
     archive: &mut zip::read::ZipArchive<R>,
     part: &str,
     sheet_name: &str,
     sheets: &SheetIds,
-    media: &mut Vec<Media>,
-    media_by_path: &mut HashMap<String, u32>,
+    shared: &mut Shared,
     notes: &mut Notes,
 ) -> Vec<Drawing> {
     let mut drawings = Vec::new();
@@ -311,6 +356,12 @@ fn load_drawing_part<R: Read + std::io::Seek>(
     };
     let rels = relationships(archive, part);
     for anchor_node in doc.children() {
+        if shared.drawings >= MAX_DRAWINGS {
+            notes.push(format!(
+                "{sheet_name}: its drawings past the first {MAX_DRAWINGS} of the workbook were left out"
+            ));
+            break;
+        }
         let anchor = match anchor_node.tag_name() {
             "twoCellAnchor" => {
                 match (
@@ -379,7 +430,7 @@ fn load_drawing_part<R: Read + std::io::Seek>(
                     ));
                     continue;
                 };
-                let index = match media_by_path.get(&target) {
+                let index = match shared.media_by_path.get(&target) {
                     Some(index) => *index,
                     None => {
                         let extension = target
@@ -403,18 +454,18 @@ fn load_drawing_part<R: Read + std::io::Seek>(
                             ));
                             continue;
                         };
-                        let index = media.len() as u32;
+                        let index = shared.media.len() as u32;
                         let extension = if extension == "jpg" {
                             "jpeg"
                         } else {
                             &extension
                         };
-                        media.push(Media {
+                        shared.media.push(Media {
                             name: format!("image{}.{extension}", index + 1),
                             content_type: content_type.to_string(),
                             bytes,
                         });
-                        media_by_path.insert(target, index);
+                        shared.media_by_path.insert(target, index);
                         index
                     }
                 };
@@ -434,12 +485,23 @@ fn load_drawing_part<R: Read + std::io::Seek>(
                     continue;
                 };
                 let label = format!("{sheet_name}: {name}");
-                let Some(chart) =
-                    parse_part(archive, &target).and_then(|doc| chart(&doc, sheets, &label, notes))
-                else {
+                if !shared.charts.contains_key(&target) {
+                    let read = parse_part(archive, &target)
+                        .and_then(|doc| chart(&doc, sheets, &label, notes));
+                    shared.charts.insert(target.clone(), read);
+                }
+                let Some(Some(chart)) = shared.charts.get(&target) else {
                     continue;
                 };
-                DrawingKind::Chart(Box::new(chart))
+                let size = size_of_chart(chart);
+                if shared.charts_size + size > MAX_CHARTS_SIZE {
+                    notes.push(format!(
+                        "{label}: a chart past what a workbook may hold of them was left out"
+                    ));
+                    continue;
+                }
+                shared.charts_size += size;
+                DrawingKind::Chart(Box::new(chart.clone()))
             }
             other => {
                 let what = match other {
@@ -451,6 +513,7 @@ fn load_drawing_part<R: Read + std::io::Seek>(
                 continue;
             }
         };
+        shared.drawings += 1;
         drawings.push(Drawing {
             anchor,
             name,
@@ -476,8 +539,7 @@ pub(crate) fn load_drawings<R: Read + std::io::Seek>(
         .iter()
         .map(|w| (w.name.clone(), w.sheet_id))
         .collect();
-    let mut media = Vec::new();
-    let mut media_by_path = HashMap::new();
+    let mut shared = Shared::default();
     for (worksheet, part) in worksheets.iter_mut().zip(sheet_parts) {
         let drawing_parts: Vec<String> = relationships(archive, part)
             .into_values()
@@ -485,14 +547,20 @@ pub(crate) fn load_drawings<R: Read + std::io::Seek>(
             .map(|(_, target)| target)
             .collect();
         for drawing_part in drawing_parts {
+            if !shared.drawing_parts.insert(drawing_part.clone()) {
+                notes.push(format!(
+                    "{}: drawings that are another sheet's were left out",
+                    worksheet.name
+                ));
+                continue;
+            }
             let name = worksheet.name.clone();
             worksheet.drawings.extend(load_drawing_part(
                 archive,
                 &drawing_part,
                 &name,
                 &sheets,
-                &mut media,
-                &mut media_by_path,
+                &mut shared,
                 notes,
             ));
         }
@@ -500,7 +568,7 @@ pub(crate) fn load_drawings<R: Read + std::io::Seek>(
     for name in chart_sheets {
         notes.push(format!("{name}: a chart sheet was left out"));
     }
-    media
+    shared.media
 }
 
 /// The part of each worksheet in the workbook's relationships, in order,

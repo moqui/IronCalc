@@ -4,7 +4,7 @@ use ironcalc_base::expressions::parser::{
     new_parser_english, static_analysis::add_implicit_intersection, Parser,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{BufReader, Read},
     num::ParseIntError,
 };
@@ -685,6 +685,7 @@ fn load_sheet_rels<R: Read + std::io::Seek>(
     path: &str,
     tables: &mut HashMap<String, Table>,
     sheet_name: &str,
+    parts: &mut HashSet<String>,
 ) -> Result<(Vec<Comment>, HashMap<String, String>), XlsxError> {
     // ...xl/worksheets/sheet6.xml -> xl/worksheets/_rels/sheet6.xml.rels
     let mut comments = Vec::new();
@@ -706,15 +707,19 @@ fn load_sheet_rels<R: Read + std::io::Seek>(
         if t.ends_with("comments") {
             // Target="../comments1.xml" or, in openpyxl, "/xl/comments/comment1.xml"
             let path = resolve_target(folder, get_attribute(rel, "Target")?);
-            comments = load_comments(archive, &path)?;
+            if parts.insert(path.clone()) {
+                comments = load_comments(archive, &path)?;
+            }
         } else if t.ends_with("hyperlink") {
             let id = get_attribute(rel, "Id")?.to_string();
             let target = get_attribute(rel, "Target")?.to_string();
             hyperlinks.insert(id, target);
         } else if t.ends_with("table") {
             let path = resolve_target(folder, get_attribute(rel, "Target")?);
-            let table = load_table(archive, &path, sheet_name)?;
-            tables.insert(table.name.clone(), table);
+            if parts.insert(path.clone()) {
+                let table = load_table(archive, &path, sheet_name)?;
+                tables.insert(table.name.clone(), table);
+            }
         }
     }
     Ok((comments, hyperlinks))
@@ -1012,6 +1017,10 @@ fn sheet_relationship<'a>(
     })
 }
 
+/// How many sheets of a workbook may show a part that is another sheet's.
+/// Each is read in full, and no program writes one.
+const MAX_REPEATED_SHEETS: usize = 8;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_sheets<R: Read + std::io::Seek>(
     archive: &mut zip::read::ZipArchive<R>,
@@ -1025,13 +1034,26 @@ pub(super) fn load_sheets<R: Read + std::io::Seek>(
 ) -> Result<Vec<Worksheet>, XlsxError> {
     // load comments, tables and hyperlink relationships
     let mut sheet_rels = HashMap::new();
+    // Every part belongs to one sheet, and is read for it once; a few sheets
+    // may show the part of another
+    let mut parts = HashSet::new();
+    let mut repeated = 0;
     for sheet in &workbook.worksheets {
         let rel = sheet_relationship(rels, &sheet.name, &sheet.id)?;
         if rel.rel_type.ends_with("worksheet") {
             let path = resolve_target("xl", &rel.target);
+            if !parts.insert(path.clone()) {
+                repeated += 1;
+                if repeated > MAX_REPEATED_SHEETS {
+                    return Err(XlsxError::Xml(format!(
+                        "Corrupt XML structure: the sheet \"{}\" is another sheet's part",
+                        sheet.name
+                    )));
+                }
+            }
             sheet_rels.insert(
                 &sheet.id,
-                load_sheet_rels(archive, &path, tables, &sheet.name)?,
+                load_sheet_rels(archive, &path, tables, &sheet.name, &mut parts)?,
             );
         }
     }

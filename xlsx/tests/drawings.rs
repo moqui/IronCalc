@@ -308,6 +308,54 @@ fn what_is_written_is_read_back() {
     assert_eq!(read.media, model.workbook.media);
 }
 
+/// Two drawings of a sheet may show the same chart part, as two may show the
+/// same image: each has the chart.
+#[test]
+fn a_chart_part_that_two_drawings_show_is_read_for_both() {
+    let model = workbook();
+    let mut written = parts(&model);
+    let (name, xml) = written
+        .iter_mut()
+        .find(|(name, xml)| {
+            name.starts_with("xl/drawings/drawing")
+                && String::from_utf8_lossy(xml).matches("r:id=").count() > 1
+        })
+        .unwrap();
+    // Every chart frame shows the first one's chart
+    let text = String::from_utf8(xml.clone()).unwrap();
+    let pieces: Vec<&str> = text.split("r:id=\"").collect();
+    let first = pieces[1].split('"').next().unwrap().to_string();
+    let same = pieces[1..].iter().fold(pieces[0].to_string(), |all, rest| {
+        format!("{all}r:id=\"{first}\"{}", rest.split_once('"').unwrap().1)
+    });
+    let frames = pieces.len() - 1;
+    *xml = same.into_bytes();
+    let name = name.clone();
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in &written {
+        archive
+            .start_file(name.as_str(), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut archive, bytes).unwrap();
+    }
+    let (read, _) = import(&archive.finish().unwrap().into_inner());
+    let charts: Vec<&Chart> = read
+        .worksheets
+        .iter()
+        .map(|w| {
+            w.drawings
+                .iter()
+                .filter_map(|d| match &d.kind {
+                    DrawingKind::Chart(chart) => Some(chart.as_ref()),
+                    DrawingKind::Image { .. } => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .find(|charts| charts.len() == frames)
+        .unwrap_or_else(|| panic!("{name}: {frames} frames"));
+    assert!(charts.iter().all(|chart| *chart == charts[0]));
+}
+
 #[test]
 fn charts_of_other_applications_are_read_and_the_rest_noted() {
     for (file, charts) in [
