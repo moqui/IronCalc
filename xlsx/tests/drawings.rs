@@ -311,6 +311,34 @@ fn what_is_written_is_read_back() {
 /// Two drawings of a sheet may show the same chart part, as two may show the
 /// same image: each has the chart.
 #[test]
+fn a_sheet_named_longer_than_excel_does_is_read() {
+    let name = "Sales data of every region, by quarter ".repeat(6);
+    let name = name.trim();
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (part, bytes) in parts(&workbook()) {
+        archive
+            .start_file(part.as_str(), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let bytes = if part.ends_with(".xml") {
+            String::from_utf8(bytes)
+                .unwrap()
+                .replace("Sales data", name)
+                .into_bytes()
+        } else {
+            bytes
+        };
+        std::io::Write::write_all(&mut archive, &bytes).unwrap();
+    }
+    let (read, notes) = import(&archive.finish().unwrap().into_inner());
+    assert!(read.worksheets.iter().any(|sheet| sheet.name == name));
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(read
+        .worksheets
+        .iter()
+        .any(|sheet| !sheet.drawings.is_empty()));
+}
+
+#[test]
 fn a_chart_part_that_two_drawings_show_is_read_for_both() {
     let model = workbook();
     let mut written = parts(&model);

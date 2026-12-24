@@ -24,8 +24,41 @@ const RELATIONSHIPS_NS: &str =
 /// The sheets of the workbook as charts name them, with their ids.
 type SheetIds = Vec<(String, u32)>;
 
-/// What the import of the drawings left out, for the notes.
-pub(crate) type Notes = Vec<String>;
+/// The most notes of an import; a last one says how many more there were.
+const MAX_NOTES: usize = 500;
+
+/// What the import of the drawings left out, said to whoever imports.
+#[derive(Default)]
+pub(crate) struct Notes {
+    list: Vec<String>,
+    more: usize,
+}
+
+impl Notes {
+    fn push(&mut self, note: String) {
+        if self.list.len() < MAX_NOTES {
+            self.list.push(note);
+        } else {
+            self.more += 1;
+        }
+    }
+
+    pub(crate) fn into_list(mut self) -> Vec<String> {
+        if self.more > 0 {
+            self.list
+                .push(format!("{} more of these notes were left out", self.more));
+        }
+        self.list
+    }
+}
+
+/// A name of the file as a note gives it: the first of its characters.
+fn shown(name: &str) -> &str {
+    match name.char_indices().nth(100) {
+        Some((end, _)) => &name[..end],
+        None => name,
+    }
+}
 
 /// The most drawings of a workbook, over all its sheets; the ones after them
 /// are left out.
@@ -255,6 +288,7 @@ fn chart(doc: &XmlNode, sheets: &SheetIds, name: &str, notes: &mut Notes) -> Opt
         "doughnutChart" => ChartKind::Doughnut,
         "scatterChart" => ChartKind::Scatter,
         other => {
+            let other = shown(other);
             notes.push(format!("{name}: a chart of type {other} was left out"));
             return None;
         }
@@ -262,7 +296,7 @@ fn chart(doc: &XmlNode, sheets: &SheetIds, name: &str, notes: &mut Notes) -> Opt
     if plots.len() > 1 {
         notes.push(format!(
             "{name}: a chart of more than one type keeps only its first ({})",
-            first.tag_name()
+            shown(first.tag_name())
         ));
     }
     let grouping = match val(first, "grouping") {
@@ -443,7 +477,8 @@ fn load_drawing_part<R: Read + std::io::Seek>(
                             "gif" => "image/gif",
                             _ => {
                                 notes.push(format!(
-                                    "{sheet_name}: an image of type {extension} was left out"
+                                    "{sheet_name}: an image of type {} was left out",
+                                    shown(&extension)
                                 ));
                                 continue;
                             }
@@ -480,11 +515,12 @@ fn load_drawing_part<R: Read + std::io::Seek>(
                     .map(|(_, target)| target.clone());
                 let Some(target) = target else {
                     notes.push(format!(
-                        "{sheet_name}: {name}, a frame that is not a chart, was left out"
+                        "{sheet_name}: {}, a frame that is not a chart, was left out",
+                        shown(&name)
                     ));
                     continue;
                 };
-                let label = format!("{sheet_name}: {name}");
+                let label = format!("{sheet_name}: {}", shown(&name));
                 if !shared.charts.contains_key(&target) {
                     let read = parse_part(archive, &target)
                         .and_then(|doc| chart(&doc, sheets, &label, notes));
@@ -509,7 +545,10 @@ fn load_drawing_part<R: Read + std::io::Seek>(
                     "grpSp" => "a group of shapes",
                     _ => "a connector",
                 };
-                notes.push(format!("{sheet_name}: {what} ({name}) was left out"));
+                notes.push(format!(
+                    "{sheet_name}: {what} ({}) was left out",
+                    shown(&name)
+                ));
                 continue;
             }
         };

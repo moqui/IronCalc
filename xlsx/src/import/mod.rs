@@ -130,7 +130,7 @@ fn load_xlsx_with_notes<R: Read + std::io::Seek>(
     tz: &str,
 ) -> Result<(Workbook, bool, Vec<String>), XlsxError> {
     let mut archive = zip::ZipArchive::new(reader)?;
-    let mut notes = Vec::new();
+    let mut notes = drawings::Notes::default();
 
     let mut shared_strings = SharedStringTable::new(read_shared_strings(&mut archive)?);
     let mut workbook = load_workbook(&mut archive)?;
@@ -216,7 +216,7 @@ fn load_xlsx_with_notes<R: Read + std::io::Seek>(
     };
     // Excel stores named functions as defined names with a LAMBDA formula
     workbook.lambda_defined_names_to_named_functions();
-    Ok((workbook, full_calc_on_load, notes))
+    Ok((workbook, full_calc_on_load, notes.into_list()))
 }
 
 // Imports a file from disk into an internal representation, with the values

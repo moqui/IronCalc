@@ -10,6 +10,10 @@ use super::{
     worksheets::{Sheet, WorkbookXML},
 };
 
+/// The most characters of a sheet's name. Excel writes up to 31 and other
+/// programs longer ones. Notes and the errors of cells repeat the name.
+const MAX_SHEET_NAME: usize = 255;
+
 pub(super) fn load_workbook<R: Read + std::io::Seek>(
     archive: &mut zip::read::ZipArchive<R>,
 ) -> Result<WorkbookXML, XlsxError> {
@@ -35,6 +39,12 @@ pub(super) fn load_workbook<R: Read + std::io::Seek>(
         .collect();
     for sheet in sheet_nodes {
         let name = get_attribute(sheet, "name")?.to_string();
+        if name.chars().count() > MAX_SHEET_NAME {
+            return Err(XlsxError::Xml(format!(
+                "The name of sheet {} in the workbook's list of sheets (xl/workbook.xml) is longer than {MAX_SHEET_NAME} characters",
+                sheets.len() + 1
+            )));
+        }
         let sheet_id = get_attribute(sheet, "sheetId")?.to_string();
         let sheet_id = sheet_id.parse::<u32>()?;
         let id = sheet
