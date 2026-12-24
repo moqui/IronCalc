@@ -273,6 +273,12 @@ impl<'a> Model<'a> {
                 let (row2, column2) = self
                     .clip_to_used_area(sheet, row1, column1, right.row, right.column)
                     .map_err(|message| CalcResult::new_error(Error::ERROR, *cell, message))?;
+                let last = CellReferenceIndex {
+                    sheet,
+                    row: row2,
+                    column: column2,
+                };
+                self.keep_range(left, last, std::mem::size_of::<f64>(), *cell)?;
                 for row in row1..=row2 {
                     for column in column1..=column2 {
                         let cell_ref = CellReferenceIndex { sheet, row, column };

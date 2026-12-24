@@ -88,3 +88,48 @@ fn sumproduct_reads_whole_columns() {
     assert_eq!(model._get_text("D1"), "25005000");
     assert_eq!(model._get_text("D2"), "12512500");
 }
+
+#[test]
+fn an_array_counts_for_the_cells_it_is_written_to() {
+    let mut model = model(&[]);
+    // A declared area of one cell shows the first value of its array
+    for row in 1..=20 {
+        model
+            .set_user_array_formula(0, row, 3, 1, 1, "=SEQUENCE(20000)")
+            .unwrap();
+    }
+    // An array with something in its way is not written
+    for column in ["E", "F", "G", "H", "I", "J", "K", "L"] {
+        model._set(&format!("{column}1"), "=SEQUENCE(20000)");
+        model._set(&format!("{column}9"), "x");
+    }
+    model._set("N1", "=SEQUENCE(20000)");
+    model.evaluate();
+    for row in 1..=20 {
+        assert_eq!(model._get_text(&format!("C{row}")), "1");
+    }
+    assert_eq!(model._get_text("E1"), "#SPILL!");
+    assert_eq!(model._get_text("N20000"), "20000");
+}
+
+#[test]
+fn a_function_that_takes_an_empty_cell_as_0_reads_a_range_as_before() {
+    let mut model = new_empty_model();
+    for (cell, value) in [
+        ("A1", "2"),
+        ("A2", "3"),
+        ("A4", "4"),
+        ("B1", "-1000"),
+        ("B2", "1100"),
+        ("C1", "2025-01-01"),
+        ("C2", "2026-01-01"),
+        ("D1", "=MULTINOMIAL(A1:A5)"),
+        ("D2", "=ROUND(XIRR(B1:B2,C1:C2),6)"),
+    ] {
+        model._set(cell, value);
+    }
+    model.set_evaluation_memory_limit(Some(4 * MB));
+    model.evaluate();
+    assert_eq!(model._get_text("D1"), "1260");
+    assert_eq!(model._get_text("D2"), "0.1");
+}

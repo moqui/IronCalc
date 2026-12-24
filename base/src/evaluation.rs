@@ -601,9 +601,9 @@ impl Evaluation {
         }
     }
 
-    /// Counts the cells that an array is about to be spilled into. False when
+    /// Counts the cells that an array is about to be written to. False when
     /// there is no memory for them.
-    fn spill(&mut self, cells: usize) -> bool {
+    pub(crate) fn spill(&mut self, cells: usize) -> bool {
         let bytes = cells.saturating_mul(std::mem::size_of::<Cell>());
         let all = self.spilled.saturating_add(bytes);
         if all > self.memory_limit {
@@ -1635,18 +1635,17 @@ impl<'a> Model<'a> {
         } else {
             result
         };
-        let result = match &result {
-            CalcResult::Array(array)
+        // An array formula with a declared area writes that area, whatever the
+        // size of its array; what a dynamic one writes is counted where it is
+        // known (`spill_dynamic_array`)
+        let result = match (&result, cell.array) {
+            (CalcResult::Array(_), Some((false, (width, height))))
                 if self.evaluation.restart.is_none()
                     && !self
                         .evaluation
-                        .spill(array.len() * array.first().map_or(0, Vec::len)) =>
+                        .spill(width.max(0) as usize * height.max(0) as usize) =>
             {
-                CalcResult::new_error(
-                    Error::SPILL,
-                    cell_reference,
-                    "The arrays of the workbook need more memory than there is".to_string(),
-                )
+                CalcResult::new_error(Error::SPILL, cell_reference, NO_ROOM_TO_SPILL.to_string())
             }
             _ => result,
         };
@@ -1897,6 +1896,10 @@ pub struct EvaluationChanges {
 fn is_not_in_time(result: &CalcResult) -> bool {
     matches!(result, CalcResult::Error { error: Error::CALC, message, .. } if message == NOT_IN_TIME)
 }
+
+/// Why an array is not written when there is no memory for its cells.
+pub(crate) const NO_ROOM_TO_SPILL: &str =
+    "The arrays of the workbook need more memory than there is";
 
 /// The value of a formula that its evaluation had no time for.
 pub(crate) fn not_in_time(cell_reference: CellReferenceIndex) -> CalcResult {

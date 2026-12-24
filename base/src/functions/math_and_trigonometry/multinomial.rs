@@ -56,6 +56,11 @@ impl<'a> Model<'a> {
                             "Ranges are in different sheets".to_string(),
                         );
                     }
+                    // An empty cell is a 0, so there is a value for every cell
+                    let each = std::mem::size_of::<u64>();
+                    if let Err(refused) = self.keep_range(left, right, each, cell) {
+                        return refused;
+                    }
                     for row in left.row..=right.row {
                         for column in left.column..=right.column {
                             match self.evaluate_cell(

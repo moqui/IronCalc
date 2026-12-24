@@ -44,7 +44,7 @@ use crate::{
     utils as common,
 };
 
-use crate::evaluation::{CellKey, Evaluation, FormulaCell, Seen};
+use crate::evaluation::{CellKey, Evaluation, FormulaCell, Seen, NO_ROOM_TO_SPILL};
 pub(crate) use crate::names::ParsedDefinedName;
 pub use crate::names::{DefinedNameEntry, NamedFunctionCheck, NamedFunctionEntry};
 use crate::{cf_types::CfCellResult, tz::Tz};
@@ -1751,6 +1751,9 @@ impl<'a> Model<'a> {
         }
         if blocked {
             return Ok(spill_error("Cannot spill array result"));
+        }
+        if !self.evaluation.spill(width as usize * height as usize) {
+            return Ok(spill_error(NO_ROOM_TO_SPILL));
         }
 
         let writes: Vec<CellKey> = (row..row + height)
