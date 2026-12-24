@@ -133,3 +133,29 @@ fn a_function_that_takes_an_empty_cell_as_0_reads_a_range_as_before() {
     assert_eq!(model._get_text("D1"), "1260");
     assert_eq!(model._get_text("D2"), "0.1");
 }
+
+#[test]
+fn a_declared_area_with_no_room_is_left_as_it_is() {
+    let mut model = model(&[]);
+    // Each area takes about 1 MB, and shows one value in all of its cells
+    for column in 3..=7 {
+        model
+            .set_user_array_formula(0, 1, column, 1, 20_000, "=SUM(A1:A1000)")
+            .unwrap();
+    }
+    model.evaluate();
+    let shown = |model: &Model| -> Vec<String> {
+        ["C1", "C20000", "F20000", "G1", "G2", "G20000"]
+            .iter()
+            .map(|cell| model._get_text(cell))
+            .collect()
+    };
+    assert_eq!(
+        shown(&model),
+        ["2000", "2000", "2000", "#SPILL!", "#SPILL!", "#SPILL!"]
+    );
+    // The area is still the formula's, and is written once there is room
+    model.set_evaluation_memory_limit(None);
+    model.evaluate();
+    assert_eq!(shown(&model), ["2000"; 6]);
+}

@@ -1635,25 +1635,20 @@ impl<'a> Model<'a> {
         } else {
             result
         };
-        // An array formula with a declared area writes that area, whatever the
-        // size of its array; what a dynamic one writes is counted where it is
-        // known (`spill_dynamic_array`)
-        let result = match (&result, cell.array) {
-            (CalcResult::Array(_), Some((false, (width, height))))
-                if self.evaluation.restart.is_none()
-                    && !self
-                        .evaluation
-                        .spill(width.max(0) as usize * height.max(0) as usize) =>
-            {
-                CalcResult::new_error(Error::SPILL, cell_reference, NO_ROOM_TO_SPILL.to_string())
-            }
-            _ => result,
+        // An array formula with a declared area writes that area, whatever it
+        // comes to; what a dynamic one writes is counted where it is known
+        // (`spill_dynamic_array`)
+        let area = match cell.array {
+            Some((false, (width, height))) => width.max(0) as usize * height.max(0) as usize,
+            _ => 0,
         };
         let stored = if self.evaluation.restart.is_some() {
             // Abandoned pass: store nothing.
             Ok(())
-        } else {
+        } else if area == 0 || self.evaluation.spill(area) {
             self.set_cells_with_result(cell_reference, cell, &result)
+        } else {
+            self.set_no_room_for_area(cell_reference, cell)
         };
         self.evaluation.stack.pop();
         if let Err(message) = stored {

@@ -29,6 +29,7 @@ use crate::error::XlsxError;
 use super::{
     auto_filter::load_auto_filter,
     conditional_formatting::load_conditional_formatting,
+    merged_cells::{clear_covered_cells, retain_disjoint},
     shared_strings::{decode_xlsx_escapes, SharedStringTable},
     sheet_data::{read_sheet_data, SheetDataXml},
     tables::load_table,
@@ -303,12 +304,6 @@ fn load_merge_cells(ws: &XmlNode) -> Result<Vec<MergedCell>, XlsxError> {
             if width < 1 || height < 1 || (width == 1 && height == 1) {
                 continue;
             }
-            if merged_cells
-                .iter()
-                .any(|m| m.intersects(row, column, width, height))
-            {
-                continue;
-            }
             merged_cells.push(MergedCell {
                 row,
                 column,
@@ -317,6 +312,7 @@ fn load_merge_cells(ws: &XmlNode) -> Result<Vec<MergedCell>, XlsxError> {
             });
         }
     }
+    retain_disjoint(&mut merged_cells);
     Ok(merged_cells)
 }
 
@@ -728,6 +724,60 @@ fn load_sheet_rels<R: Read + std::io::Seek>(
 /// Maximum number of cells a single `<hyperlink>` range is expanded to
 const MAX_HYPERLINK_RANGE_CELLS: i64 = 10_000;
 
+/// Maximum number of bytes that the links of a workbook take, all sheets
+/// together, with a link for each cell. Excel keeps up to 65,530 links in a
+/// sheet; with a hundred characters each those are about 10 MB.
+const MAX_LINK_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum number of cells that the array formulas of a workbook write, all
+/// sheets together: eight whole columns. A file has an element for each of
+/// them, but a cell is written whether its element is there or not.
+const MAX_ARRAY_CELLS: i64 = 8 * 1_048_576;
+
+/// What the elements of a workbook that stand for many cells come to, for all
+/// the sheets read so far.
+#[derive(Default)]
+pub(super) struct Totals {
+    array_cells: i64,
+    link_bytes: usize,
+}
+
+impl Totals {
+    /// Counts the cells of an array formula, an error if they are too many.
+    pub(super) fn add_array(
+        &mut self,
+        sheet_name: &str,
+        width: i32,
+        height: i32,
+    ) -> Result<(), XlsxError> {
+        self.array_cells += i64::from(width.max(0)) * i64::from(height.max(0));
+        if self.array_cells > MAX_ARRAY_CELLS {
+            return Err(XlsxError::Xml(format!(
+                "The array formulas of the workbook, up to those of sheet '{sheet_name}', cover more than {MAX_ARRAY_CELLS} cells"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Counts a link that is copied to so many cells. False, and nothing is
+    /// counted, if there is no room for them.
+    fn add_link(&mut self, link: &Link, cells: usize) -> bool {
+        let (text, tooltip) = match link {
+            Link::External { target, tooltip } => (target, tooltip),
+            Link::Internal { location, tooltip } => (location, tooltip),
+        };
+        let one = std::mem::size_of::<((i32, i32), Link)>()
+            + text.len()
+            + tooltip.as_ref().map_or(0, String::len);
+        let all = self.link_bytes.saturating_add(one.saturating_mul(cells));
+        if all > MAX_LINK_BYTES {
+            return false;
+        }
+        self.link_bytes = all;
+        true
+    }
+}
+
 /// Loads the `<hyperlinks>` element of a worksheet:
 /// ```xml
 /// <hyperlinks>
@@ -742,6 +792,7 @@ const MAX_HYPERLINK_RANGE_CELLS: i64 = 10_000;
 fn load_hyperlinks(
     ws: &XmlNode,
     hyperlink_rels: &HashMap<String, String>,
+    totals: &mut Totals,
 ) -> Result<HashMap<(i32, i32), Link>, XlsxError> {
     let mut links = HashMap::new();
     let hyperlink_nodes = ws
@@ -785,10 +836,16 @@ fn load_hyperlinks(
         };
         // The range is expanded to one link per cell. A corrupt or malicious file
         // could use an enormous range (up to the whole sheet); in that case only
-        // the top-left cell gets the link instead of exhausting memory.
+        // the top-left cell gets the link instead of exhausting memory. The
+        // same goes for a range that the links of the workbook have no room
+        // left for, and a link that not even one cell has room for is skipped.
         let cell_count = (row_end - row_start + 1) as i64 * (column_end - column_start + 1) as i64;
-        if cell_count > MAX_HYPERLINK_RANGE_CELLS {
-            links.insert((row_start, column_start), link);
+        if cell_count > MAX_HYPERLINK_RANGE_CELLS
+            || !totals.add_link(&link, cell_count.max(0) as usize)
+        {
+            if totals.add_link(&link, 1) {
+                links.insert((row_start, column_start), link);
+            }
             continue;
         }
         for row in row_start..=row_end {
@@ -920,6 +977,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     defined_names: Vec<DefinedNameS>,
     theme: &Theme,
     dxfs: &mut Vec<Dxf>,
+    totals: &mut Totals,
 ) -> Result<Worksheet, XlsxError> {
     let sheet_name = &settings.name;
     let sheet_id = settings.id;
@@ -942,6 +1000,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
         &mut parser,
         shared_strings,
         value_metadata,
+        totals,
     )?;
     let ws = &worksheet;
 
@@ -955,25 +1014,9 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
 
     let merged_cells = load_merge_cells(ws)?;
 
-    // Covered cells of a merged range must not hold content (an engine
-    // invariant); Excel leaves them empty but third-party producers sometimes
-    // leave values behind, so we clear them here (keeping their styles).
-    for merged_cell in &merged_cells {
-        for row in merged_cell.row..=merged_cell.last_row() {
-            for column in merged_cell.column..=merged_cell.last_column() {
-                if row == merged_cell.row && column == merged_cell.column {
-                    continue;
-                }
-                if let Some(cell) = sheet_data.cell_mut(row, column) {
-                    *cell = Cell::EmptyCell {
-                        s: cell.get_style(),
-                    };
-                }
-            }
-        }
-    }
+    clear_covered_cells(&mut sheet_data, &merged_cells);
 
-    let links = load_hyperlinks(ws, &settings.hyperlink_rels)?;
+    let links = load_hyperlinks(ws, &settings.hyperlink_rels, totals)?;
 
     let conditional_formatting = load_conditional_formatting(ws, theme, dxfs)?;
 
@@ -1061,6 +1104,7 @@ pub(super) fn load_sheets<R: Read + std::io::Seek>(
     // load all sheets
     let worksheets: &Vec<String> = &workbook.worksheets.iter().map(|s| s.name.clone()).collect();
     let mut sheets = Vec::new();
+    let mut totals = Totals::default();
 
     let defined_names = workbook.get_defined_names_with_scope();
 
@@ -1092,6 +1136,7 @@ pub(super) fn load_sheets<R: Read + std::io::Seek>(
                 defined_names.clone(),
                 theme,
                 dxfs,
+                &mut totals,
             )?;
             sheets.push(s);
         }
@@ -1109,7 +1154,7 @@ mod tests {
 
     use crate::import::worksheets::{
         get_default_column_width, get_sheet_view, load_columns, load_hyperlinks, parse_cell_number,
-        parse_reference,
+        parse_reference, Totals,
     };
 
     #[test]
@@ -1192,7 +1237,7 @@ mod tests {
         // no relationships: the r:id hyperlink is dangling
         let rels = HashMap::new();
 
-        let links = load_hyperlinks(ws, &rels).unwrap();
+        let links = load_hyperlinks(ws, &rels, &mut Totals::default()).unwrap();
 
         let internal = Link::Internal {
             location: "Target!A1".to_string(),

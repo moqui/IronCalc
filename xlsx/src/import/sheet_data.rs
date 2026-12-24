@@ -21,7 +21,7 @@ use super::util::parse_bool_with_default;
 use super::value_metadata::ValueMetadata;
 use super::worksheets::{
     find_or_add_formula, from_a1_to_rc, get_cell_from_excel, parse_cell_reference, parse_range,
-    CellArrayKind,
+    CellArrayKind, Totals,
 };
 use super::xml::{attribute_value_of, reference_of, string_text, XmlNode, XmlTreeBuilder};
 use quick_xml::XmlVersion;
@@ -139,6 +139,7 @@ struct SheetDataReader<'a, 'p> {
     parser: &'a mut Parser<'p>,
     shared_strings: &'a mut SharedStringTable,
     value_metadata: &'a ValueMetadata,
+    totals: &'a mut Totals,
 
     sheet_data: SheetData,
     rows: Vec<Row>,
@@ -615,6 +616,8 @@ impl SheetDataReader<'_, '_> {
                             "The first cell of the range of an array formula must be the anchor cell".to_string(),
                         ));
                     }
+                    let (width, height) = (column2 - column1 + 1, row2 - row1 + 1);
+                    self.totals.add_array(self.sheet_name, width, height)?;
                     for r in row1..=row2 {
                         for c in column1..=column2 {
                             if r == row1 && c == column1 {
@@ -624,13 +627,11 @@ impl SheetDataReader<'_, '_> {
                             self.array_cell.insert((r, c), (r_index, column_index));
                         }
                     }
-                    if cell.is_dynamic_array {
-                        array_kind =
-                            CellArrayKind::DynamicArray(column2 - column1 + 1, row2 - row1 + 1);
+                    array_kind = if cell.is_dynamic_array {
+                        CellArrayKind::DynamicArray(width, height)
                     } else {
-                        array_kind =
-                            CellArrayKind::ArrayFormula(column2 - column1 + 1, row2 - row1 + 1);
-                    }
+                        CellArrayKind::ArrayFormula(width, height)
+                    };
                     let formula = from_a1_to_rc(formula_text, self.parser, context, true)?;
                     formula_index = find_or_add_formula(
                         formula,
@@ -688,6 +689,7 @@ pub(super) fn read_sheet_data<R: BufRead>(
     parser: &mut Parser,
     shared_strings: &mut SharedStringTable,
     value_metadata: &ValueMetadata,
+    totals: &mut Totals,
 ) -> Result<SheetDataXml, XlsxError> {
     let mut reader = quick_xml::Reader::from_reader(reader);
     let mut tree = XmlTreeBuilder::new();
@@ -700,6 +702,7 @@ pub(super) fn read_sheet_data<R: BufRead>(
         parser,
         shared_strings,
         value_metadata,
+        totals,
         sheet_data: SheetData::new(),
         rows: Vec::new(),
         shared_formulas: Vec::new(),

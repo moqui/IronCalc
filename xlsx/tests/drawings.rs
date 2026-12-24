@@ -308,8 +308,6 @@ fn what_is_written_is_read_back() {
     assert_eq!(read.media, model.workbook.media);
 }
 
-/// Two drawings of a sheet may show the same chart part, as two may show the
-/// same image: each has the chart.
 #[test]
 fn a_sheet_named_longer_than_excel_does_is_read() {
     let name = "Sales data of every region, by quarter ".repeat(6);
@@ -338,6 +336,8 @@ fn a_sheet_named_longer_than_excel_does_is_read() {
         .any(|sheet| !sheet.drawings.is_empty()));
 }
 
+/// Two drawings of a sheet may show the same chart part, as two may show the
+/// same image: each has the chart.
 #[test]
 fn a_chart_part_that_two_drawings_show_is_read_for_both() {
     let model = workbook();

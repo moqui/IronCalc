@@ -1,6 +1,7 @@
 mod auto_filter;
 mod conditional_formatting;
 mod drawings;
+mod merged_cells;
 mod metadata;
 pub(crate) mod shared_strings;
 mod sheet_data;

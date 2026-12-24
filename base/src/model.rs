@@ -1679,6 +1679,48 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    /// Stores the error of an array formula for whose declared area there is no
+    /// memory: in the formula cell and in the cells of the area that are on the
+    /// sheet already, so that none keeps an older value. No cell is made.
+    pub(crate) fn set_no_room_for_area(
+        &mut self,
+        anchor: CellReferenceIndex,
+        cell: FormulaCell,
+    ) -> Result<(), String> {
+        let CellReferenceIndex { sheet, row, column } = anchor;
+        let Some((_, area)) = cell.array else {
+            return Ok(());
+        };
+        let (width, height) = area;
+        let error = CalcResult::new_error(Error::SPILL, anchor, NO_ROOM_TO_SPILL.to_string());
+        // The formula cell alone
+        let alone = FormulaCell {
+            array: Some((false, (1, 1))),
+            ..cell
+        };
+        self.set_cells_with_result(anchor, alone, &error)?;
+        let worksheet = self.workbook.worksheet_mut(sheet)?;
+        if let Some(Cell::ArrayFormula { r, .. }) = worksheet.cell_mut(row, column) {
+            *r = area;
+        }
+        for r in row..row + height {
+            let columns: Vec<i32> = worksheet
+                .sheet_data
+                .cells_in_row_between(r, column, column + width - 1)
+                .filter(|(_, cell)| {
+                    matches!(cell.as_ref(), Cell::SpillCell { a, .. } if *a == (row, column))
+                })
+                .map(|(c, _)| c)
+                .collect();
+            for c in columns {
+                if let Some(Cell::SpillCell { v, .. }) = worksheet.cell_mut(r, c) {
+                    *v = SpillValue::Error(Error::SPILL);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Spills `array` from the dynamic anchor at `anchor`, which currently
     /// occupies `old_area` (width, height). Returns the error the anchor must
     /// store instead when the array cannot be spilled: it would leave the sheet,
